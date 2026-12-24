@@ -52,6 +52,10 @@ sweep_interval: 2s
 # Advisory TTL used when a caller gives none.
 default_ttl: 30m
 
+# Usage history for "rlease stats". It stays on this machine.
+# Default: $XDG_STATE_HOME/resource-leased/history.jsonl; set to "" to disable.
+# history_file: ""
+
 resources:
   gpu0:
     description: "RTX 3080 Ti"
@@ -63,6 +67,15 @@ resources:
     aliases: ["3060"]
     env:
       CUDA_VISIBLE_DEVICES: "1"
+
+  # A model server that spans both GPUs. Uncomment to use:
+  #   rlease acquire llm --use qwen4 --ttl 5m
+  # llm:
+  #   description: "llama.cpp router"
+  #   requires: [gpu0, gpu1]   # taken together, all or nothing
+  #   shared_by: use           # holders with the same --use run side by side
+  #   # Run before gpu0/gpu1 goes to anyone else (copy configs/llama-unload.py).
+  #   unload: ["/usr/bin/python3", "-I", "/path/to/llama-unload.py", "http://127.0.0.1:8080"]
 `
 
 // Resource describes one leasable resource.
@@ -70,6 +83,15 @@ type Resource struct {
 	Description string            `yaml:"description"`
 	Aliases     []string          `yaml:"aliases"`
 	Env         map[string]string `yaml:"env"`
+
+	// Requires makes this a composite: leasing it takes all of these plain
+	// resources, atomically.
+	Requires []string `yaml:"requires"`
+	// SharedBy "use" lets requests with the same non-empty use hold it at once.
+	SharedBy string `yaml:"shared_by"`
+	// Unload is a command (argv, no shell) run before a required resource is
+	// handed to someone who is not leasing this composite.
+	Unload []string `yaml:"unload"`
 }
 
 // Config is the parsed configuration.
@@ -78,6 +100,7 @@ type Config struct {
 	HTTP          string // empty disables the TCP listener
 	SweepInterval time.Duration
 	DefaultTTL    time.Duration
+	History       string // usage history file; empty disables
 	Resources     map[string]Resource
 }
 
@@ -86,6 +109,7 @@ type file struct {
 	HTTP          *string             `yaml:"http"`
 	SweepInterval string              `yaml:"sweep_interval"`
 	DefaultTTL    string              `yaml:"default_ttl"`
+	History       *string             `yaml:"history_file"`
 	Resources     map[string]Resource `yaml:"resources"`
 }
 
@@ -108,6 +132,19 @@ func DefaultSocket() string {
 		return filepath.Join(dir, "resource-leased.sock")
 	}
 	return "/tmp/resource-leased-" + strconv.Itoa(os.Getuid()) + ".sock"
+}
+
+// DefaultHistory returns the default usage history path.
+func DefaultHistory() string {
+	dir := os.Getenv("XDG_STATE_HOME")
+	if dir == "" {
+		home, err := os.UserHomeDir()
+		if err != nil {
+			return ""
+		}
+		dir = filepath.Join(home, ".local", "state")
+	}
+	return filepath.Join(dir, "resource-leased", "history.jsonl")
 }
 
 // Load reads path. A missing file yields the built-in defaults.
@@ -137,6 +174,13 @@ func Parse(data []byte) (*Config, error) {
 	c := &Config{Socket: f.Socket, HTTP: DefaultHTTPAddr, Resources: f.Resources}
 	if c.Socket == "" {
 		c.Socket = DefaultSocket()
+	}
+	c.History = DefaultHistory()
+	if f.History != nil {
+		c.History = *f.History
+	}
+	if c.History != "" && !filepath.IsAbs(c.History) {
+		return nil, fmt.Errorf("history_file must be an absolute path or empty, got %q", c.History)
 	}
 	if f.HTTP != nil {
 		c.HTTP = *f.HTTP
@@ -169,6 +213,36 @@ func Parse(data []byte) (*Config, error) {
 				return nil, fmt.Errorf("empty or duplicate resource name/alias %q", id)
 			}
 			seen[id] = true
+		}
+	}
+	canonical := map[string]string{}
+	for _, n := range names {
+		canonical[n] = n
+		for _, a := range c.Resources[n].Aliases {
+			canonical[a] = n
+		}
+	}
+	for _, n := range names {
+		r := c.Resources[n]
+		if r.SharedBy != "" && r.SharedBy != "use" {
+			return nil, fmt.Errorf(`%s: shared_by must be "use"`, n)
+		}
+		if len(r.Unload) > 0 && len(r.Requires) == 0 {
+			return nil, fmt.Errorf("%s: unload needs requires", n)
+		}
+		members := map[string]bool{}
+		for i, m := range r.Requires {
+			target, ok := canonical[m]
+			switch {
+			case !ok:
+				return nil, fmt.Errorf("%s: requires unknown resource %q", n, m)
+			case len(c.Resources[target].Requires) > 0 || target == n:
+				return nil, fmt.Errorf("%s: may only require plain resources, not %q", n, m)
+			case members[target]:
+				return nil, fmt.Errorf("%s: requires %q twice", n, m)
+			}
+			members[target] = true
+			r.Requires[i] = target
 		}
 	}
 	return c, nil

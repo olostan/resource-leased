@@ -29,16 +29,20 @@ import (
 	"time"
 
 	"github.com/olostan/resource-leased/internal/lease"
+	"github.com/olostan/resource-leased/internal/telemetry"
 )
 
 // AcquireRequest is the body of POST /v1/acquire.
 type AcquireRequest struct {
 	Resource       string `json:"resource"`
+	Use            string `json:"use,omitempty"`
 	TTL            string `json:"ttl,omitempty"`
 	Wait           string `json:"wait,omitempty"`
 	Owner          string `json:"owner,omitempty"`
 	PID            int    `json:"pid,omitempty"`
 	HoldConnection bool   `json:"hold_connection,omitempty"`
+	// Progress streams {"queued":true,...} lines while waiting.
+	Progress bool `json:"progress,omitempty"`
 }
 
 // ReleaseRequest is the body of POST /v1/release.
@@ -59,24 +63,32 @@ type RenewRequest struct {
 // Response is the body of acquire, release and renew responses.
 type Response struct {
 	Acquired bool              `json:"acquired,omitempty"`
+	Queued   bool              `json:"queued,omitempty"`   // progress line: not decided yet
+	Position int               `json:"position,omitempty"` // place in the queue
 	Released *bool             `json:"released,omitempty"`
 	Lease    *lease.Lease      `json:"lease,omitempty"` // yours, or the holder's when busy
 	Env      map[string]string `json:"env,omitempty"`
+	Holders  int               `json:"holders,omitempty"` // busy: how many leases block you
 	Waiters  int               `json:"waiters,omitempty"`
-	Error    string            `json:"error,omitempty"` // busy, not_holder, unknown_resource, invalid, shutting_down
+	Error    string            `json:"error,omitempty"` // busy, not_holder, unknown_resource, invalid, unload_failed, shutting_down
 	Message  string            `json:"message,omitempty"`
 }
 
 // StatusResponse is the body of GET /v1/status.
 type StatusResponse struct {
-	Resources []lease.Status `json:"resources"`
+	Resources []lease.Status     `json:"resources"`
+	Queue     []lease.QueueEntry `json:"queue"`
 }
 
-// Handler returns the API handler.
-func Handler(m *lease.Manager) http.Handler {
+// Handler returns the API handler. Without a collector there are no
+// /v1/stats and /metrics endpoints.
+func Handler(m *lease.Manager, collector ...*telemetry.Collector) http.Handler {
 	mux := http.NewServeMux()
+	if len(collector) > 0 {
+		usage(mux, m, collector[0])
+	}
 	mux.HandleFunc("/v1/status", method(http.MethodGet, func(w http.ResponseWriter, r *http.Request) {
-		write(w, http.StatusOK, StatusResponse{m.Status()})
+		write(w, http.StatusOK, StatusResponse{m.Status(), m.Queue()})
 	}))
 	mux.HandleFunc("/v1/acquire", method(http.MethodPost, func(w http.ResponseWriter, r *http.Request) { acquire(m, w, r) }))
 	mux.HandleFunc("/v1/release", method(http.MethodPost, func(w http.ResponseWriter, r *http.Request) {
@@ -143,40 +155,86 @@ func acquire(m *lease.Manager, w http.ResponseWriter, r *http.Request) {
 		fail(w, err)
 		return
 	}
-	var flusher http.Flusher
-	if q.HoldConnection {
-		var ok bool
-		if flusher, ok = w.(http.Flusher); !ok {
-			fail(w, fmt.Errorf("%w: streaming unsupported", lease.ErrInvalid))
-			return
+	flusher, canStream := w.(http.Flusher)
+	if (q.HoldConnection || q.Progress) && !canStream {
+		fail(w, fmt.Errorf("%w: streaming unsupported", lease.ErrInvalid))
+		return
+	}
+
+	// Once a line has been streamed the status is already 200, so later
+	// outcomes, including errors, are further lines.
+	streaming := false
+	send := func(resp Response) error {
+		if !streaming {
+			w.Header().Set("Content-Type", "application/x-ndjson")
+			streaming = true
+		}
+		err := json.NewEncoder(w).Encode(resp)
+		flusher.Flush()
+		return err
+	}
+	req := lease.Request{
+		Resource: q.Resource, Use: q.Use, Owner: q.Owner, PID: q.PID, Hold: q.HoldConnection, TTL: ttl, Wait: wait,
+	}
+	if q.Progress {
+		req.Notify = func(e lease.QueueEntry) {
+			send(Response{Queued: true, Position: e.Position, Lease: e.Blocker})
 		}
 	}
-	l, err := m.Acquire(r.Context(), lease.Request{
-		Resource: q.Resource, Owner: q.Owner, PID: q.PID, Hold: q.HoldConnection, TTL: ttl, Wait: wait,
-	})
+	l, err := m.Acquire(r.Context(), req)
 	if err != nil {
+		if streaming {
+			_, resp := failure(err)
+			send(resp)
+			return
+		}
 		fail(w, err)
 		return
 	}
 	resp := Response{Acquired: true, Lease: &l, Env: m.Env(l.Resource)}
 	if !q.HoldConnection {
+		if streaming {
+			send(resp)
+			return
+		}
 		write(w, http.StatusOK, resp)
 		return
 	}
 
 	// Stream-bound lease: one JSON line now, then the connection is the lease.
 	defer m.Release(l.Resource, l.ID, 0)
-	w.Header().Set("Content-Type", "application/x-ndjson")
-	if json.NewEncoder(w).Encode(resp) != nil {
+	if send(resp) != nil {
 		return
 	}
-	flusher.Flush()
 	select {
 	case <-r.Context().Done():
 	case <-l.Done: // released through the API, or the pid died
 		released := true
-		json.NewEncoder(w).Encode(Response{Released: &released})
+		send(Response{Released: &released})
 	}
+}
+
+func usage(mux *http.ServeMux, m *lease.Manager, c *telemetry.Collector) {
+	mux.HandleFunc("/v1/stats", method(http.MethodGet, func(w http.ResponseWriter, r *http.Request) {
+		since := 24 * time.Hour
+		if s := r.URL.Query().Get("since"); s != "" {
+			var err error
+			if since, err = duration("since", s); err != nil {
+				fail(w, err)
+				return
+			}
+		}
+		stats, err := c.Stats(since)
+		if err != nil {
+			fail(w, err)
+			return
+		}
+		write(w, http.StatusOK, stats)
+	}))
+	mux.HandleFunc("/metrics", method(http.MethodGet, func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/plain; version=0.0.4")
+		c.WriteMetrics(w, m.Status())
+	}))
 }
 
 func events(m *lease.Manager, w http.ResponseWriter, r *http.Request) {
@@ -244,24 +302,32 @@ func duration(name, s string) (time.Duration, error) {
 }
 
 func fail(w http.ResponseWriter, err error) {
+	code, resp := failure(err)
+	write(w, code, resp)
+}
+
+func failure(err error) (int, Response) {
 	resp := Response{Message: err.Error()}
 	code := http.StatusInternalServerError
 	var busy *lease.BusyError
 	switch {
 	case errors.As(err, &busy):
 		code, resp.Error, resp.Lease, resp.Waiters = http.StatusConflict, "busy", &busy.Holder, busy.Waiters
+		resp.Holders = busy.Holders
 	case errors.Is(err, lease.ErrNotHolder):
 		code, resp.Error = http.StatusConflict, "not_holder"
 	case errors.Is(err, lease.ErrUnknownResource):
 		code, resp.Error = http.StatusNotFound, "unknown_resource"
 	case errors.Is(err, lease.ErrInvalid):
 		code, resp.Error = http.StatusBadRequest, "invalid"
+	case errors.Is(err, lease.ErrUnload):
+		code, resp.Error = http.StatusBadGateway, "unload_failed"
 	case errors.Is(err, context.Canceled):
 		code, resp.Error, resp.Message = http.StatusServiceUnavailable, "shutting_down", "daemon is shutting down"
 	default:
 		resp.Error = "internal"
 	}
-	write(w, code, resp)
+	return code, resp
 }
 
 func write(w http.ResponseWriter, code int, v any) {

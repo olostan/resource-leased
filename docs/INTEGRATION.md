@@ -55,12 +55,12 @@ class _UnixConnection(http.client.HTTPConnection):
 
 
 @contextlib.contextmanager
-def lease(resource, ttl="30m", wait="0s", owner="python"):
+def lease(resource, ttl="30m", wait="0s", owner="python", use=""):
     conn = _UnixConnection("localhost")
     try:
         conn.request("POST", "/v1/acquire", json.dumps({
             "resource": resource, "ttl": ttl, "wait": wait,
-            "owner": owner, "hold_connection": True}))
+            "owner": owner, "use": use, "hold_connection": True}))
         resp = conn.getresponse()
         reply = json.loads(resp.readline())
         if resp.status == 409:
@@ -76,6 +76,13 @@ def lease(resource, ttl="30m", wait="0s", owner="python"):
 with lease("gpu0", ttl="20m", wait="10m") as got:
     os.environ.update(got.get("env", {}))  # before importing torch
     ...
+```
+
+Using a model server shared with other tools:
+
+```python
+with lease("llm", use="qwen4", ttl="5m", wait="10m"):
+    ...  # call http://127.0.0.1:8080 with "model": "qwen4"
 ```
 
 A daemon restart ends the stream without telling your code until it reads.

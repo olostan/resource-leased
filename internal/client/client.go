@@ -18,14 +18,17 @@
 package client
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net"
 	"net/http"
 	"os"
+	"strings"
 	"syscall"
 
 	"github.com/olostan/resource-leased/internal/server"
@@ -67,28 +70,88 @@ func (c *Client) Status(ctx context.Context) (server.StatusResponse, error) {
 // Post calls a POST endpoint. API-level failures are reported in the response.
 // An acquire with a wait blocks until the daemon answers or ctx is cancelled.
 func (c *Client) Post(ctx context.Context, path string, body any) (server.Response, error) {
-	var out server.Response
-	_, err := c.do(ctx, http.MethodPost, path, body, &out)
-	return out, err
+	return c.PostProgress(ctx, path, body, nil)
 }
 
-func (c *Client) do(ctx context.Context, method, path string, body, out any) (int, error) {
+// PostProgress is Post, passing each "queued" progress line to queued.
+func (c *Client) PostProgress(ctx context.Context, path string, body any, queued func(server.Response)) (server.Response, error) {
+	resp, err := c.send(ctx, http.MethodPost, path, body)
+	if err != nil {
+		return server.Response{}, err
+	}
+	defer resp.Body.Close()
+	dec := json.NewDecoder(resp.Body)
+	for {
+		var out server.Response
+		if err := dec.Decode(&out); err != nil {
+			return out, fmt.Errorf("bad response (HTTP %d): %w", resp.StatusCode, err)
+		}
+		if !out.Queued {
+			return out, nil
+		}
+		if queued != nil {
+			queued(out)
+		}
+	}
+}
+
+// Get decodes the JSON reply of a GET endpoint into out.
+func (c *Client) Get(ctx context.Context, path string, out any) error {
+	code, err := c.do(ctx, http.MethodGet, path, nil, out)
+	if err == nil && code != http.StatusOK {
+		err = fmt.Errorf("%s: HTTP %d", path, code)
+	}
+	return err
+}
+
+// Events calls handle with the JSON of each event until ctx is cancelled or
+// the daemon goes away.
+func (c *Client) Events(ctx context.Context, handle func(string)) error {
+	resp, err := c.send(ctx, http.MethodGet, "/v1/events", nil)
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+	lines := bufio.NewScanner(resp.Body)
+	for lines.Scan() {
+		if data, ok := strings.CutPrefix(lines.Text(), "data: "); ok {
+			handle(data)
+		}
+	}
+	if ctx.Err() != nil {
+		return nil
+	}
+	if err := lines.Err(); err != nil {
+		return err
+	}
+	return errors.New("event stream ended: the daemon stopped")
+}
+
+func (c *Client) send(ctx context.Context, method, path string, body any) (*http.Response, error) {
 	var r io.Reader
 	if body != nil {
 		data, err := json.Marshal(body)
 		if err != nil {
-			return 0, err
+			return nil, err
 		}
 		r = bytes.NewReader(data)
 	}
 	req, err := http.NewRequestWithContext(ctx, method, c.Base+path, r)
 	if err != nil {
-		return 0, err
+		return nil, err
 	}
 	req.Header.Set("Content-Type", "application/json")
 	resp, err := c.HTTP.Do(req)
 	if err != nil {
-		return 0, fmt.Errorf("cannot reach daemon (is `resource-leased daemon` running?): %w", err)
+		return nil, fmt.Errorf("cannot reach daemon (is `resource-leased daemon` running?): %w", err)
+	}
+	return resp, nil
+}
+
+func (c *Client) do(ctx context.Context, method, path string, body, out any) (int, error) {
+	resp, err := c.send(ctx, method, path, body)
+	if err != nil {
+		return 0, err
 	}
 	defer resp.Body.Close()
 	if err := json.NewDecoder(resp.Body).Decode(out); err != nil {

@@ -33,6 +33,7 @@ import (
 	"github.com/olostan/resource-leased/internal/config"
 	"github.com/olostan/resource-leased/internal/lease"
 	"github.com/olostan/resource-leased/internal/server"
+	"github.com/olostan/resource-leased/internal/telemetry"
 )
 
 type alive struct{}
@@ -201,5 +202,89 @@ func TestUnixSocket(t *testing.T) {
 	os.WriteFile(regular, []byte("keep"), 0o600)
 	if _, _, err := server.ListenUnix(regular); err == nil {
 		t.Fatal("must not delete a regular file")
+	}
+}
+
+func TestSharedUseAndUnloadFailure(t *testing.T) {
+	cfg, err := config.Parse([]byte("resources: {gpu0: {}, llm: {requires: [gpu0], shared_by: use, unload: [x]}}"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	m := lease.NewManager(cfg, alive{})
+	m.RunUnload = func(context.Context, []string, []string) error { return io.ErrUnexpectedEOF }
+	s := httptest.NewServer(server.Handler(m))
+	defer s.Close()
+	c := &client.Client{HTTP: s.Client(), Base: s.URL}
+	ctx := context.Background()
+
+	for _, pid := range []int{1, 2} {
+		got, err := c.Post(ctx, "/v1/acquire", server.AcquireRequest{Resource: "llm", Use: "qwen4", PID: pid})
+		if err != nil || !got.Acquired || got.Lease.Use != "qwen4" {
+			t.Fatalf("%+v %v", got, err)
+		}
+	}
+	busy, _ := c.Post(ctx, "/v1/acquire", server.AcquireRequest{Resource: "gpu0", PID: 3})
+	if busy.Error != "busy" || busy.Holders != 2 || busy.Lease.Resource != "llm" {
+		t.Fatalf("%+v", busy)
+	}
+	for _, pid := range []int{1, 2} {
+		c.Post(ctx, "/v1/release", server.ReleaseRequest{Resource: "llm", PID: pid})
+	}
+	failed, _ := c.Post(ctx, "/v1/acquire", server.AcquireRequest{Resource: "gpu0", PID: 3})
+	if failed.Error != "unload_failed" || failed.Acquired {
+		t.Fatalf("%+v", failed)
+	}
+}
+
+func TestProgressStreamQueueStatsAndMetrics(t *testing.T) {
+	cfg, err := config.Parse([]byte("resources: {gpu0: {}}"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	m := lease.NewManager(cfg, alive{})
+	tel := telemetry.New(filepath.Join(t.TempDir(), "h.jsonl"))
+	m.Observe = tel.Record
+	s := httptest.NewServer(server.Handler(m, tel))
+	defer s.Close()
+	c := &client.Client{HTTP: s.Client(), Base: s.URL}
+	ctx := context.Background()
+
+	first, _ := c.Post(ctx, "/v1/acquire", server.AcquireRequest{Resource: "gpu0", PID: 1, Owner: "a"})
+
+	// Times out while queued: the failure arrives in-band after the progress.
+	var positions []int
+	out, err := c.PostProgress(ctx, "/v1/acquire",
+		server.AcquireRequest{Resource: "gpu0", PID: 2, Wait: "50ms", Progress: true},
+		func(q server.Response) { positions = append(positions, q.Position) })
+	if err != nil || out.Error != "busy" || len(positions) != 1 || positions[0] != 1 {
+		t.Fatalf("%+v %v %v", out, positions, err)
+	}
+
+	// Granted after queueing.
+	out, err = c.PostProgress(ctx, "/v1/acquire",
+		server.AcquireRequest{Resource: "gpu0", PID: 3, Wait: "1m", Progress: true},
+		func(server.Response) {
+			var st server.StatusResponse
+			if err := c.Get(ctx, "/v1/status", &st); err != nil || len(st.Queue) != 1 || st.Queue[0].PID != 3 {
+				t.Errorf("queue: %+v %v", st.Queue, err)
+			}
+			m.Release("gpu0", first.Lease.ID, 0)
+		})
+	if err != nil || !out.Acquired {
+		t.Fatalf("%+v %v", out, err)
+	}
+
+	var stats telemetry.Stats
+	if err := c.Get(ctx, "/v1/stats?since=1h", &stats); err != nil || len(stats.Rows) == 0 {
+		t.Fatalf("%+v %v", stats, err)
+	}
+	resp, err := s.Client().Get(s.URL + "/metrics")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	body, _ := io.ReadAll(resp.Body)
+	if !strings.Contains(string(body), `event="abandoned"} 1`) {
+		t.Fatalf("%s", body)
 	}
 }
