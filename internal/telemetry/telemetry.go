@@ -90,6 +90,13 @@ func New(path string) *Collector {
 		events: map[key]int{}, held: map[string]float64{}, waited: map[string]float64{}}
 }
 
+// SetPath changes where history is written.
+func (c *Collector) SetPath(path string) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.path = path
+}
+
 // Record counts an event. A history write failure is logged, never fatal:
 // telemetry must not stop leasing.
 func (c *Collector) Record(e lease.Event) {

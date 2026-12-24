@@ -13,9 +13,15 @@ bash -c '
 '
 ```
 
+## Priority
+
+Add `--priority low` for background work (summaries, indexing, batch runs) and
+`--priority high` only when a person is waiting for the answer.
+
 ## Using the local model server
 
-If `rlease status` lists `llm`, lease it with the model name around your calls:
+`rlease status --json` shows each resource's `endpoint`; lease the one matching
+the server you call. If it is `llm`, lease it with the model name around your calls:
 
 ```bash
 token=$(rlease acquire llm --pid $$ --use qwen4 --ttl 5m --wait 8m --owner "agent:myproject")

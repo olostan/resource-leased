@@ -42,6 +42,8 @@ rlease release gpu0 --token "$token"
 | `status [--json]` | holders, ETAs, and who is queued |
 | `events` | follow queue and lease events as JSON lines |
 | `stats [--since 24h] [--json]` | usage per resource, use and owner |
+| `reload` | re-read the config, keeping leases and the queue |
+| `version` | client and daemon versions |
 | `daemon` | foreground server |
 
 Exit codes: `0` success, `75` busy or wait timed out, `1` error.
@@ -61,7 +63,26 @@ exits, the lease is reclaimed. Pass `--pid` when:
 [configs/config.example.yaml](configs/config.example.yaml). Unknown resource
 names are rejected. `env` is only a hint returned to callers; check the GPU
 numbering against `nvidia-smi -L` (set `CUDA_DEVICE_ORDER=PCI_BUS_ID` to make
-CUDA use the same order). Restart the service after editing.
+CUDA use the same order).
+
+After editing, run `rlease reload` (or `systemctl --user reload
+resource-leased`, and check the journal). Leases and the queue are kept. A file
+with an error changes nothing, and so does removing a resource, or changing its
+`requires`, while it is held or waited for. New `http` or `socket` values need a
+restart.
+
+### Letting tools find a resource
+
+```yaml
+  llm:
+    endpoint: "http://127.0.0.1:8080"
+    labels: {kind: llm}
+```
+
+Both appear in `rlease status --json`, so a tool that knows which server it
+calls can find the resource to lease. `endpoint` is plain text to the daemon:
+`localhost` and `127.0.0.1` are not treated as equal, and it must not contain
+credentials.
 
 ## Model servers: several resources, shared by use
 
@@ -117,6 +138,16 @@ You keep your place only while the request stays connected: after a timeout you
 join again at the back. For long queues, use a long `--wait` and run the command
 in the background.
 
+### Priorities
+
+`--priority high|normal|low` sets your place in the queue: higher goes first,
+first come within a level. Give background jobs `low` and interactive work
+`high`.
+
+Priority never interrupts a holder, so background jobs should lease per unit of
+work and release in between. A steady stream of higher requests can keep a `low`
+one waiting until its `--wait` runs out.
+
 ## Usage telemetry
 
 Everything stays on your machine; nothing is sent anywhere.
@@ -137,6 +168,7 @@ Give each tool a stable `--owner` so the numbers group well.
 
 ```sh
 systemctl --user status resource-leased
+rlease reload                                # apply config changes
 systemctl --user restart resource-leased     # drops all leases, see below
 journalctl --user -u resource-leased -f      # acquire/release/reclaim log
 loginctl enable-linger "$USER"               # keep running while logged out
@@ -144,7 +176,7 @@ loginctl enable-linger "$USER"               # keep running while logged out
 
 ## Limitations
 
-- **Leases are held in memory.** A daemon restart forgets them while their
+- **Leases are held in memory.** A daemon restart (not a reload) forgets them while their
   owners keep working. Check `rlease status` first. `install` will not restart
   a daemon that has active leases.
 - Not a security boundary: status and busy replies include tokens.
