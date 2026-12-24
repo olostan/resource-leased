@@ -33,6 +33,8 @@ resources:
   #   rlease acquire llm --use qwen4 --ttl 5m
   # llm:
   #   description: "llama.cpp router"
+  #   endpoint: "http://127.0.0.1:8080"   # lets tools find this resource
+  #   labels: {kind: llm}
   #   requires: [gpu0, gpu1]   # taken together, all or nothing
   #   shared_by: use           # holders with the same --use run side by side
   #   # Run before gpu0/gpu1 goes to anyone else (copy configs/llama-unload.py).

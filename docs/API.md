@@ -30,8 +30,13 @@ curl -s --unix-socket $S http://localhost/v1/status
 
 `remaining_seconds` is negative when overdue; the lease is still held.
 
-`queue` lists waiting requests, first come first:
-`{"position":1,"resource":"gpu0","owner":"b","pid":4300,"waiting_seconds":42}`.
+`version` is the daemon's build version (absent before this field existed).
+A resource may carry `endpoint` and `labels` from the config, to match it to a
+service.
+
+`queue` lists waiting requests, next first:
+`{"position":1,"resource":"gpu0","owner":"b","pid":4300,"priority":"normal",
+"waiting_seconds":42}`.
 `position` counts only requests for the same hardware.
 
 `leases` lists every lease using that hardware, so a lease on `llm` also appears
@@ -49,6 +54,7 @@ configuration.
 | `ttl` | advisory ETA, counted from the grant; default `default_ttl` |
 | `wait` | queue (FIFO) for up to this long; default no wait |
 | `owner` | label shown to others |
+| `priority` | `low`, `normal` (default) or `high`: order in the queue, never preempts |
 | `hold_connection` | tie the lease to this request's connection |
 | `progress` | stream your queue position while waiting |
 
@@ -114,6 +120,18 @@ by `pid` likewise renews all of them.
 ```sh
 curl -s --unix-socket $S http://localhost/v1/renew -d "{\"resource\":\"gpu0\",\"pid\":$$,\"ttl\":\"20m\"}"
 ```
+
+## POST /v1/reload
+
+Unix socket only. Re-reads the config file and keeps leases and the queue.
+
+```sh
+curl -s --unix-socket $S -X POST http://localhost/v1/reload
+```
+
+`200`: `{"reloaded":true,"restart_needed":["http"]}`. `400` with `message`:
+nothing changed (bad or missing file, or a held resource would be removed or
+have its `requires` changed).
 
 ## GET /v1/events
 

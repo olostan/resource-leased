@@ -24,6 +24,7 @@ import (
 	"io"
 	"io/fs"
 	"net"
+	"net/url"
 	"os"
 	"path/filepath"
 	"sort"
@@ -72,6 +73,8 @@ resources:
   #   rlease acquire llm --use qwen4 --ttl 5m
   # llm:
   #   description: "llama.cpp router"
+  #   endpoint: "http://127.0.0.1:8080"   # lets tools find this resource
+  #   labels: {kind: llm}
   #   requires: [gpu0, gpu1]   # taken together, all or nothing
   #   shared_by: use           # holders with the same --use run side by side
   #   # Run before gpu0/gpu1 goes to anyone else (copy configs/llama-unload.py).
@@ -83,6 +86,11 @@ type Resource struct {
 	Description string            `yaml:"description"`
 	Aliases     []string          `yaml:"aliases"`
 	Env         map[string]string `yaml:"env"`
+
+	// Endpoint is the URL of the service behind the resource, and Labels are
+	// free-form. Both only help clients find the right resource.
+	Endpoint string            `yaml:"endpoint"`
+	Labels   map[string]string `yaml:"labels"`
 
 	// Requires makes this a composite: leasing it takes all of these plain
 	// resources, atomically.
@@ -229,6 +237,15 @@ func Parse(data []byte) (*Config, error) {
 		}
 		if len(r.Unload) > 0 && len(r.Requires) == 0 {
 			return nil, fmt.Errorf("%s: unload needs requires", n)
+		}
+		if r.Endpoint != "" {
+			u, err := url.Parse(r.Endpoint)
+			if err != nil || u.Scheme == "" || u.Host == "" {
+				return nil, fmt.Errorf("%s: endpoint must be a URL such as http://127.0.0.1:8080", n)
+			}
+			if u.User != nil { // status is readable by any local process
+				return nil, fmt.Errorf("%s: endpoint must not contain credentials", n)
+			}
 		}
 		members := map[string]bool{}
 		for i, m := range r.Requires {

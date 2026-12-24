@@ -30,6 +30,7 @@ import (
 
 	"github.com/olostan/resource-leased/internal/lease"
 	"github.com/olostan/resource-leased/internal/telemetry"
+	"github.com/olostan/resource-leased/internal/version"
 )
 
 // AcquireRequest is the body of POST /v1/acquire.
@@ -40,6 +41,7 @@ type AcquireRequest struct {
 	Wait           string `json:"wait,omitempty"`
 	Owner          string `json:"owner,omitempty"`
 	PID            int    `json:"pid,omitempty"`
+	Priority       string `json:"priority,omitempty"` // low, normal (default), high
 	HoldConnection bool   `json:"hold_connection,omitempty"`
 	// Progress streams {"queued":true,...} lines while waiting.
 	Progress bool `json:"progress,omitempty"`
@@ -76,6 +78,7 @@ type Response struct {
 
 // StatusResponse is the body of GET /v1/status.
 type StatusResponse struct {
+	Version   string             `json:"version"`
 	Resources []lease.Status     `json:"resources"`
 	Queue     []lease.QueueEntry `json:"queue"`
 }
@@ -88,7 +91,7 @@ func Handler(m *lease.Manager, collector ...*telemetry.Collector) http.Handler {
 		usage(mux, m, collector[0])
 	}
 	mux.HandleFunc("/v1/status", method(http.MethodGet, func(w http.ResponseWriter, r *http.Request) {
-		write(w, http.StatusOK, StatusResponse{m.Status(), m.Queue()})
+		write(w, http.StatusOK, StatusResponse{version.String(), m.Status(), m.Queue()})
 	}))
 	mux.HandleFunc("/v1/acquire", method(http.MethodPost, func(w http.ResponseWriter, r *http.Request) { acquire(m, w, r) }))
 	mux.HandleFunc("/v1/release", method(http.MethodPost, func(w http.ResponseWriter, r *http.Request) {
@@ -155,6 +158,11 @@ func acquire(m *lease.Manager, w http.ResponseWriter, r *http.Request) {
 		fail(w, err)
 		return
 	}
+	priority, err := lease.ParsePriority(q.Priority)
+	if err != nil {
+		fail(w, err)
+		return
+	}
 	flusher, canStream := w.(http.Flusher)
 	if (q.HoldConnection || q.Progress) && !canStream {
 		fail(w, fmt.Errorf("%w: streaming unsupported", lease.ErrInvalid))
@@ -174,7 +182,7 @@ func acquire(m *lease.Manager, w http.ResponseWriter, r *http.Request) {
 		return err
 	}
 	req := lease.Request{
-		Resource: q.Resource, Use: q.Use, Owner: q.Owner, PID: q.PID, Hold: q.HoldConnection, TTL: ttl, Wait: wait,
+		Resource: q.Resource, Use: q.Use, Owner: q.Owner, PID: q.PID, Hold: q.HoldConnection, TTL: ttl, Wait: wait, Priority: priority,
 	}
 	if q.Progress {
 		req.Notify = func(e lease.QueueEntry) {

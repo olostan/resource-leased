@@ -77,6 +77,7 @@ Description=resource-leased: cooperative local resource leases
 [Service]
 Type=simple
 ExecStart=%s daemon --config %s
+ExecReload=/bin/kill -HUP $MAINPID
 Restart=on-failure
 RestartSec=2
 
@@ -139,7 +140,7 @@ func (i *Installer) Install() error {
 		return err
 	}
 	if leases > 0 {
-		fmt.Fprintf(i.Out, "\nNOT restarting: %d active lease(s) would be lost. When idle, run:\n  systemctl --user restart %s\n", leases, unitName)
+		fmt.Fprintf(i.Out, "\nNOT restarting: %d active lease(s) would be lost. When idle, run:\n  systemctl --user restart %s\n(Config changes alone need no restart: rlease reload)\n", leases, unitName)
 	} else if err := i.Systemctl("restart", unitName); err != nil {
 		return err
 	} else {
@@ -153,7 +154,7 @@ Fish shell (~/.config/fish/config.fish):
 
 Fish completions (~/.config/fish/completions/rlease.fish):
   complete -c rlease -f
-  complete -c rlease -n __fish_use_subcommand -a 'acquire release renew status events stats daemon install uninstall'
+  complete -c rlease -n __fish_use_subcommand -a 'acquire release renew status events stats reload version daemon install uninstall'
   complete -c rlease -n '__fish_seen_subcommand_from acquire release renew' -a 'gpu0 gpu1'
 `)
 	return nil

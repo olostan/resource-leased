@@ -51,6 +51,8 @@ func TestParse(t *testing.T) {
 		"self":           "resources: {a: {requires: [a]}}",
 		"twice":          "resources: {a: {aliases: [z]}, b: {requires: [a, z]}}",
 		"bad shared_by":  "resources: {a: {shared_by: owner}}",
+		"bare endpoint":  "resources: {a: {endpoint: '127.0.0.1:8080'}}",
+		"secret in url":  "resources: {a: {endpoint: 'http://u:p@h'}}",
 		"lone unload":    "resources: {a: {unload: [x]}}",
 	} {
 		if _, err := Parse([]byte(in)); err == nil {

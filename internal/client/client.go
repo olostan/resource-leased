@@ -95,6 +95,16 @@ func (c *Client) PostProgress(ctx context.Context, path string, body any, queued
 	}
 }
 
+// Reload asks the daemon to re-read its configuration file.
+func (c *Client) Reload(ctx context.Context) (server.ReloadResponse, error) {
+	var out server.ReloadResponse
+	code, err := c.do(ctx, http.MethodPost, "/v1/reload", nil, &out)
+	if code == http.StatusNotFound {
+		return out, errors.New("the running daemon cannot reload: upgrade and restart it")
+	}
+	return out, err
+}
+
 // Get decodes the JSON reply of a GET endpoint into out.
 func (c *Client) Get(ctx context.Context, path string, out any) error {
 	code, err := c.do(ctx, http.MethodGet, path, nil, out)

@@ -29,8 +29,6 @@ import (
 	"time"
 
 	"github.com/olostan/resource-leased/internal/config"
-	"github.com/olostan/resource-leased/internal/lease"
-	"github.com/olostan/resource-leased/internal/telemetry"
 )
 
 // ListenUnix creates the API socket (mode 0600). A lock file guarantees that
@@ -71,7 +69,7 @@ func ListenUnix(path string) (net.Listener, func(), error) {
 }
 
 // Serve runs the daemon until ctx is cancelled.
-func Serve(ctx context.Context, c *config.Config, m *lease.Manager, t *telemetry.Collector) error {
+func Serve(ctx context.Context, c *config.Config, r *Reloader) error {
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 
@@ -82,9 +80,10 @@ func Serve(ctx context.Context, c *config.Config, m *lease.Manager, t *telemetry
 	defer unlock()
 	defer ul.Close()
 
-	api := Handler(m, t)
+	m := r.Manager
+	api := Handler(m, r.Collector)
 	listeners := []net.Listener{ul}
-	handlers := []http.Handler{api}
+	handlers := []http.Handler{withReload(api, r)}
 	if c.HTTP != "" {
 		tl, err := net.Listen("tcp4", c.HTTP)
 		if err != nil {
@@ -94,7 +93,7 @@ func Serve(ctx context.Context, c *config.Config, m *lease.Manager, t *telemetry
 		handlers = append(handlers, LocalOnly(api))
 	}
 
-	go m.Run(ctx, c.SweepInterval)
+	go m.Run(ctx)
 
 	errc := make(chan error, len(listeners))
 	var servers []*http.Server
