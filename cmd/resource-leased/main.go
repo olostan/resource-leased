@@ -40,6 +40,7 @@ import (
 	"github.com/olostan/resource-leased/internal/lease"
 	"github.com/olostan/resource-leased/internal/proc"
 	"github.com/olostan/resource-leased/internal/server"
+	"github.com/olostan/resource-leased/internal/telemetry"
 )
 
 const (
@@ -53,14 +54,16 @@ const usage = `usage: rlease <command> [flags]
   acquire <resource> [--use what] [--ttl 30m] [--wait 5m] [--owner name] [--pid N] [--json]
   release <resource> [--token ID | --pid N] [--json]
   renew   <resource> [--ttl 20m] [--token ID | --pid N] [--json]
-  status  [--json]
+  status  [--json]       holders and the queue
+  events                 follow queue and lease events as JSON lines
+  stats   [--since 24h] [--json]
   daemon     run the server in the foreground
   install    install the binary, config and systemd --user service
   uninstall  remove them (keeps the config)
 
 Common flags: --config FILE, --socket PATH (or $RLEASE_CONFIG, $RLEASE_SOCKET).
---pid defaults to the parent process (your shell): the lease is reclaimed when
-that process exits.
+--pid defaults to the parent process (your shell or script, skipping its
+subshells): the lease is reclaimed when that process exits.
 Exit codes: 0 success, 75 busy or wait timed out, 1 error.
 `
 
@@ -70,13 +73,13 @@ type app struct {
 }
 
 func main() {
-	a := app{stdout: os.Stdout, stderr: os.Stderr, ppid: os.Getppid()}
+	a := app{stdout: os.Stdout, stderr: os.Stderr, ppid: proc.New().ShellOwner(os.Getppid())}
 	os.Exit(a.run(os.Args[1:]))
 }
 
 type options struct {
 	resource, config, socket, owner, token, use string
-	ttl, wait                                   time.Duration
+	ttl, wait, since                            time.Duration
 	pid                                         int
 	json                                        bool
 }
@@ -93,6 +96,8 @@ func (a app) parse(cmd string, args []string) (options, error) {
 		fs.IntVar(&o.pid, "pid", 0, "owner process (default: parent process)")
 	}
 	switch cmd {
+	case "stats":
+		fs.DurationVar(&o.since, "since", 24*time.Hour, "how far back to summarize")
 	case "acquire":
 		fs.DurationVar(&o.ttl, "ttl", 0, "expected duration (advisory)")
 		fs.DurationVar(&o.wait, "wait", 0, "how long to wait if busy")
@@ -104,7 +109,7 @@ func (a app) parse(cmd string, args []string) (options, error) {
 	case "release":
 		fs.StringVar(&o.token, "token", "", "lease id")
 	}
-	if needsResource || cmd == "status" {
+	if needsResource || cmd == "status" || cmd == "stats" {
 		fs.BoolVar(&o.json, "json", false, "JSON output")
 	}
 	var positional []string
@@ -154,7 +159,7 @@ func (a app) run(args []string) int {
 	case "help", "-h", "--help":
 		fmt.Fprint(a.stdout, usage)
 		return exitOK
-	case "acquire", "release", "renew", "status", "daemon", "install", "uninstall":
+	case "acquire", "release", "renew", "status", "events", "stats", "daemon", "install", "uninstall":
 	default:
 		fmt.Fprintf(a.stderr, "unknown command %q\n%s", cmd, usage)
 		return exitError
@@ -196,6 +201,15 @@ func (a app) command(cmd string, o options) (int, error) {
 		return a.install(cmd, o.config, c)
 	case "status":
 		return a.status(c, o)
+	case "stats":
+		return a.stats(c, o)
+	case "events":
+		ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+		defer stop()
+		if err := c.Events(ctx, func(e string) { fmt.Fprintln(a.stdout, e) }); err != nil {
+			return exitError, err
+		}
+		return exitOK, nil
 	}
 
 	var path string
@@ -212,13 +226,19 @@ func (a app) command(cmd string, o options) (int, error) {
 		if o.owner == "" {
 			o.owner = defaultOwner()
 		}
-		path, body = "/v1/acquire", server.AcquireRequest{Resource: o.resource, Use: o.use, TTL: ttl, Wait: wait, Owner: o.owner, PID: o.pid}
+		path, body = "/v1/acquire", server.AcquireRequest{Resource: o.resource, Use: o.use, TTL: ttl, Wait: wait, Owner: o.owner, PID: o.pid, Progress: o.wait > 0}
 	case "release":
 		path, body = "/v1/release", server.ReleaseRequest{Resource: o.resource, Token: o.token, PID: o.pid}
 	case "renew":
 		path, body = "/v1/renew", server.RenewRequest{Resource: o.resource, TTL: ttl, Token: o.token, PID: o.pid}
 	}
-	resp, err := c.Post(context.Background(), path, body)
+	resp, err := c.PostProgress(context.Background(), path, body, func(q server.Response) {
+		behind := ""
+		if l := q.Lease; l != nil {
+			behind = fmt.Sprintf(", waiting for %q on %s, %s", l.Owner, l.Resource, eta(l.RemainingSeconds))
+		}
+		fmt.Fprintf(a.stderr, "queued for %s: position %d%s\n", o.resource, q.Position, behind)
+	})
 	if err != nil {
 		return exitError, err
 	}
@@ -300,6 +320,54 @@ func (a app) status(c *client.Client, o options) (int, error) {
 		}
 		fmt.Fprintf(w, "%s\t%s\t%s\t%s\t%s\t%s\t%d\t%s\t%s\n", r.Name, state, as, owner, pid, id, r.Waiters, when, r.Description)
 	}
+	if err := w.Flush(); err != nil || len(st.Queue) == 0 {
+		return exitOK, err
+	}
+	fmt.Fprintln(a.stdout)
+	fmt.Fprintln(w, "QUEUE\tWANTS\tOWNER\tPID\tWAITING FOR")
+	for _, q := range st.Queue {
+		wants, pid := q.Resource, "-"
+		if q.Use != "" {
+			wants += ":" + q.Use
+		}
+		if q.PID > 0 {
+			pid = strconv.Itoa(q.PID)
+		}
+		fmt.Fprintf(w, "%d\t%s\t%q\t%s\t%s\n", q.Position, wants, q.Owner, pid, human(time.Duration(q.WaitingSeconds)*time.Second))
+	}
+	return exitOK, w.Flush()
+}
+
+func (a app) stats(c *client.Client, o options) (int, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	var st telemetry.Stats
+	if err := c.Get(ctx, "/v1/stats?since="+o.since.String(), &st); err != nil {
+		return exitError, err
+	}
+	if o.json {
+		return exitOK, json.NewEncoder(a.stdout).Encode(st)
+	}
+	if !st.Enabled {
+		fmt.Fprintln(a.stdout, "usage history is disabled (history_file is empty)")
+		return exitOK, nil
+	}
+	secs := func(s float64) string { return human(time.Duration(s * float64(time.Second))) }
+	w := tabwriter.NewWriter(a.stdout, 0, 4, 2, ' ', 0)
+	fmt.Fprintln(w, "RESOURCE\tUSE\tOWNER\tLEASES\tHELD\tAVG WAIT\tMAX WAIT\tOVERRUN\tRECLAIMED\tREJECTED\tGAVE UP")
+	for _, r := range st.Rows {
+		avg := 0.0
+		if r.Leases > 0 {
+			avg = r.WaitSeconds / float64(r.Leases)
+		}
+		use := r.Use
+		if use == "" {
+			use = "-"
+		}
+		fmt.Fprintf(w, "%s\t%s\t%q\t%d\t%s\t%s\t%s\t%d\t%d\t%d\t%d\n",
+			r.Resource, use, r.Owner, r.Leases, secs(r.HeldSeconds), secs(avg), secs(r.MaxWaitSeconds),
+			r.Overruns, r.Reclaimed, r.Rejected, r.Abandoned)
+	}
 	return exitOK, w.Flush()
 }
 
@@ -307,7 +375,10 @@ func (a app) daemon(cfg *config.Config) (int, error) {
 	log.SetFlags(0) // journald adds timestamps
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
-	if err := server.Serve(ctx, cfg, lease.NewManager(cfg, proc.New())); err != nil {
+	m := lease.NewManager(cfg, proc.New())
+	t := telemetry.New(cfg.History)
+	m.Observe = t.Record
+	if err := server.Serve(ctx, cfg, m, t); err != nil {
 		return exitError, err
 	}
 	return exitOK, nil

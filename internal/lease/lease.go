@@ -100,13 +100,34 @@ type Request struct {
 	Hold     bool          // the caller ties the lease to a connection
 	TTL      time.Duration // 0 means the configured default
 	Wait     time.Duration // 0 means do not wait
+
+	// Notify, if set, is called from Acquire's goroutine when the request is
+	// queued and each time its position changes.
+	Notify func(QueueEntry)
 }
 
-// Event describes a state change.
+// Event describes a state change. Events about requests that hold nothing
+// (queued, rejected, abandoned, unload_failed) have an empty lease_id.
 type Event struct {
-	Type  string    `json:"type"` // acquire, renew, release, reclaim
-	Time  time.Time `json:"time"`
-	Lease Lease     `json:"lease"`
+	Type          string    `json:"type"` // acquire, renew, release, reclaim, queued, rejected, abandoned, unload_failed
+	Time          time.Time `json:"time"`
+	Lease         Lease     `json:"lease"`
+	WaitedSeconds float64   `json:"waited_seconds,omitempty"` // acquire, abandoned
+	HeldSeconds   float64   `json:"held_seconds,omitempty"`   // release, reclaim
+	Overrun       bool      `json:"overrun,omitempty"`        // held past its ETA
+}
+
+// QueueEntry describes a waiting request.
+type QueueEntry struct {
+	Position       int    `json:"position"` // 1 is next among requests for the same hardware
+	Resource       string `json:"resource"`
+	Use            string `json:"use,omitempty"`
+	Owner          string `json:"owner"`
+	PID            int    `json:"pid,omitempty"`
+	WaitingSeconds int64  `json:"waiting_seconds"`
+
+	// Blocker is the lease being waited for, set only for Request.Notify.
+	Blocker *Lease `json:"-"`
 }
 
 // Status describes one resource. Busy means an exclusive request would be
@@ -136,6 +157,10 @@ type waiter struct {
 	members []string
 	start   uint64
 	result  chan result // buffered; receives at most once
+
+	queuedAt time.Time
+	position int
+	moved    chan struct{} // buffered; signals a position change
 }
 
 type result struct {
@@ -153,6 +178,9 @@ type resource struct {
 type Manager struct {
 	// RunUnload runs a resource's unload command. Set before use.
 	RunUnload func(ctx context.Context, argv, env []string) error
+	// Observe, if set, sees every event. It is called with the manager locked,
+	// so it must be quick and must not call back. Set before use.
+	Observe func(Event)
 
 	mu         sync.Mutex
 	resources  map[string]*resource // by canonical name
@@ -229,6 +257,9 @@ func (m *Manager) Acquire(ctx context.Context, req Request) (Lease, error) {
 	}
 	// The lease is already held, so nobody else can load anything meanwhile.
 	if err := m.unload(ctx, l.Resource); err != nil {
+		m.mu.Lock()
+		m.publish(Event{Type: "unload_failed", Lease: Lease{Resource: l.Resource, Use: l.Use, Owner: l.Owner, PID: l.PID}})
+		m.mu.Unlock()
 		m.Release(l.Resource, l.ID, 0)
 		if ctx.Err() != nil {
 			return Lease{}, ctx.Err()
@@ -300,7 +331,8 @@ func (m *Manager) reserve(ctx context.Context, req Request) (Lease, error) {
 	}
 	req.Resource = r.name
 	m.reap() // do not report busy because of holders that already died
-	w := &waiter{req: req, members: r.members, start: start, result: make(chan result, 1)}
+	w := &waiter{req: req, members: r.members, start: start, result: make(chan result, 1),
+		queuedAt: m.now(), moved: make(chan struct{}, 1)}
 	m.queue = append(m.queue, w)
 	m.schedule()
 	select {
@@ -311,22 +343,32 @@ func (m *Manager) reserve(ctx context.Context, req Request) (Lease, error) {
 	}
 	if req.Wait == 0 {
 		err := m.busy(w)
+		m.publish(Event{Type: "rejected", Lease: w.pending()})
 		m.withdraw(w)
 		m.mu.Unlock()
 		return Lease{}, err
 	}
+	m.publish(Event{Type: "queued", Lease: w.pending()})
 	m.mu.Unlock()
 
 	timer := time.NewTimer(req.Wait)
 	defer timer.Stop()
-	select {
-	case res := <-w.result:
-		if ctx.Err() == nil {
-			return res.lease, res.err
+wait:
+	for {
+		select {
+		case res := <-w.result:
+			if ctx.Err() == nil {
+				return res.lease, res.err
+			}
+			w.result <- res // handled below as a cancellation
+			break wait
+		case <-w.moved:
+			m.notify(w)
+		case <-ctx.Done():
+			break wait
+		case <-timer.C:
+			break wait
 		}
-		w.result <- res // handled below as a cancellation
-	case <-ctx.Done():
-	case <-timer.C:
 	}
 
 	m.mu.Lock()
@@ -346,6 +388,7 @@ func (m *Manager) reserve(ctx context.Context, req Request) (Lease, error) {
 	default:
 	}
 	busy := m.busy(w)
+	m.abandon(w)
 	m.withdraw(w)
 	if err := ctx.Err(); err != nil {
 		return Lease{}, err
@@ -391,7 +434,7 @@ func (m *Manager) Renew(name, id string, pid int, ttl time.Duration) (Lease, err
 	for _, h := range mine {
 		h.ExpiresAt = m.now().Add(ttl)
 		l = m.snapshot(h)
-		m.publish("renew", l)
+		m.publish(Event{Type: "renew", Lease: l})
 	}
 	return l, nil
 }
@@ -474,6 +517,7 @@ func (m *Manager) schedule() {
 	for _, w := range m.queue {
 		switch {
 		case m.dead(w.req.PID, w.start):
+			m.abandon(w)
 			w.result <- result{err: fmt.Errorf("%w: pid %d exited while waiting", ErrInvalid, w.req.PID)}
 		case !overlaps(w.members, reserved) && len(m.blockers(w)) == 0:
 			w.result <- result{lease: m.grant(w)}
@@ -483,6 +527,21 @@ func (m *Manager) schedule() {
 		}
 	}
 	m.queue = rest
+	for i, w := range m.queue {
+		pos := 1
+		for _, earlier := range m.queue[:i] {
+			if overlaps(earlier.members, w.members) {
+				pos++
+			}
+		}
+		if pos != w.position {
+			w.position = pos
+			select {
+			case w.moved <- struct{}{}:
+			default:
+			}
+		}
+	}
 }
 
 // blockers returns the held leases that are incompatible with w.
@@ -601,7 +660,7 @@ func (m *Manager) grant(w *waiter) Lease {
 	}
 	m.held = append(m.held, h)
 	l := m.snapshot(h)
-	m.publish("acquire", l)
+	m.publish(Event{Type: "acquire", Lease: l, WaitedSeconds: now.Sub(w.queuedAt).Seconds()})
 	return l
 }
 
@@ -609,7 +668,9 @@ func (m *Manager) grant(w *waiter) Lease {
 func (m *Manager) end(h *held, reason string) {
 	m.held = slices.DeleteFunc(m.held, func(x *held) bool { return x == h })
 	close(h.done)
-	m.publish(reason, m.snapshot(h))
+	now := m.now()
+	m.publish(Event{Type: reason, Lease: m.snapshot(h),
+		HeldSeconds: now.Sub(h.StartedAt).Seconds(), Overrun: now.After(h.ExpiresAt)})
 }
 
 func (m *Manager) snapshot(h *held) Lease {
@@ -618,15 +679,62 @@ func (m *Manager) snapshot(h *held) Lease {
 	return l
 }
 
-func (m *Manager) publish(typ string, l Lease) {
-	log.Printf("%s resource=%s use=%q lease=%s owner=%q pid=%d", typ, l.Resource, l.Use, l.ID, l.Owner, l.PID)
-	e := Event{Type: typ, Time: m.now(), Lease: l}
+func (m *Manager) publish(e Event) {
+	e.Time = m.now()
+	l := e.Lease
+	log.Printf("%s resource=%s use=%q lease=%s owner=%q pid=%d", e.Type, l.Resource, l.Use, l.ID, l.Owner, l.PID)
+	if m.Observe != nil {
+		m.Observe(e)
+	}
 	for ch := range m.subs {
 		select {
 		case ch <- e:
 		default:
 		}
 	}
+}
+
+// pending describes a request that holds nothing.
+func (w *waiter) pending() Lease {
+	return Lease{Resource: w.req.Resource, Use: w.req.Use, Owner: w.req.Owner, PID: w.req.PID}
+}
+
+func (m *Manager) abandon(w *waiter) {
+	m.publish(Event{Type: "abandoned", Lease: w.pending(), WaitedSeconds: m.now().Sub(w.queuedAt).Seconds()})
+}
+
+func (m *Manager) entry(w *waiter) QueueEntry {
+	return QueueEntry{Position: w.position, Resource: w.req.Resource, Use: w.req.Use, Owner: w.req.Owner,
+		PID: w.req.PID, WaitingSeconds: int64(m.now().Sub(w.queuedAt) / time.Second)}
+}
+
+// notify calls w's Notify without holding the lock.
+func (m *Manager) notify(w *waiter) {
+	if w.req.Notify == nil {
+		return
+	}
+	m.mu.Lock()
+	if !slices.Contains(m.queue, w) {
+		m.mu.Unlock()
+		return
+	}
+	e := m.entry(w)
+	if b := m.busy(w); b.Holders > 0 {
+		e.Blocker = &b.Holder
+	}
+	m.mu.Unlock()
+	w.req.Notify(e)
+}
+
+// Queue lists waiting requests, first come first.
+func (m *Manager) Queue() []QueueEntry {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	out := []QueueEntry{}
+	for _, w := range m.queue {
+		out = append(out, m.entry(w))
+	}
+	return out
 }
 
 func overlaps(a, b []string) bool {

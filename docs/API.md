@@ -30,6 +30,10 @@ curl -s --unix-socket $S http://localhost/v1/status
 
 `remaining_seconds` is negative when overdue; the lease is still held.
 
+`queue` lists waiting requests, first come first:
+`{"position":1,"resource":"gpu0","owner":"b","pid":4300,"waiting_seconds":42}`.
+`position` counts only requests for the same hardware.
+
 `leases` lists every lease using that hardware, so a lease on `llm` also appears
 under `gpu0`; `lease` is the one expected to last longest. Each lease names the
 `resource` it was taken on and its `use`. `requires` and `shared` describe the
@@ -46,6 +50,7 @@ configuration.
 | `wait` | queue (FIFO) for up to this long; default no wait |
 | `owner` | label shown to others |
 | `hold_connection` | tie the lease to this request's connection |
+| `progress` | stream your queue position while waiting |
 
 ```sh
 curl -s --unix-socket $S http://localhost/v1/acquire \
@@ -60,6 +65,21 @@ and `waiters` the queued requests for the same hardware.
 `502`: `{"error":"unload_failed"}`: an `unload` command failed; nothing is held.
 
 Closing the connection while waiting withdraws the request.
+
+### Queue progress
+
+With `"progress": true`, a request that has to wait gets `application/x-ndjson`:
+one line when queued and one whenever its position changes, then the outcome.
+
+```
+{"queued":true,"position":2,"lease":{the lease you are waiting for}}
+{"queued":true,"position":1,"lease":{...}}
+{"acquired":true,"lease":{yours},"env":{...}}
+```
+
+The status is `200` once the first line is sent, so a later failure arrives as
+the last line, with `error` set. Check the body, not only the status. A request
+that does not wait gets the ordinary reply and status codes.
 
 ### Stream-bound leases
 
@@ -97,12 +117,45 @@ curl -s --unix-socket $S http://localhost/v1/renew -d "{\"resource\":\"gpu0\",\"
 
 ## GET /v1/events
 
-Server-sent events: `acquire`, `renew`, `release`, `reclaim`. Each `data:` is
-`{"type","time","lease"}`. A subscriber that falls behind loses events; use
-status for the truth.
+Server-sent events. Each `data:` is `{"type","time","lease"}`, plus
+`waited_seconds`, `held_seconds` and `overrun` where they apply.
+
+| `type` | Meaning |
+|---|---|
+| `queued` | a request started waiting |
+| `acquire` | granted (with `waited_seconds`) |
+| `renew`, `release` | changed or ended by its owner |
+| `reclaim` | ended because the owner process died |
+| `rejected` | busy, and the caller did not wait |
+| `abandoned` | left the queue: timeout, disconnect or process exit |
+| `unload_failed` | an `unload` command failed |
+
+A subscriber that falls behind loses events; use status for the truth.
 
 ```sh
 curl -sN --unix-socket $S http://localhost/v1/events
+```
+
+## GET /v1/stats
+
+`?since=24h` (default). `{"enabled":true,"since":"...","rows":[{"resource","use",
+"owner","leases","held_seconds","wait_seconds","max_wait_seconds","overruns",
+"reclaimed","rejected","abandoned"}]}`
+
+```sh
+curl -s --unix-socket $S 'http://localhost/v1/stats?since=168h'
+```
+
+## GET /metrics
+
+Prometheus text: `rlease_busy`, `rlease_leases_active`, `rlease_queue_length`,
+`rlease_held_seconds_total`, `rlease_wait_seconds_total` (all per `resource`)
+and `rlease_events_total{resource,event}`.
+
+```yaml
+scrape_configs:
+  - job_name: rlease
+    static_configs: [{targets: ["127.0.0.1:17420"]}]
 ```
 
 ## Errors

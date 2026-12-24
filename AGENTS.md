@@ -35,6 +35,8 @@ and the calls in one shell command (see rule 1).
 2. Exit code `75` means busy. Do not use the resource. The message says who has
    it and when they expect to finish. Wait with `--wait`, do other work, or tell
    the user. Keep `--wait` below your tool's command timeout.
+   Waiting queues you in turn, but only while the command runs. For a long queue,
+   run `acquire --wait 1h` as a background command.
 3. Release as soon as the GPU work is done, then re-acquire later if needed.
 4. `--ttl` is an estimate for others. Running long? `rlease renew gpu0 --ttl 15m --token "$token"`.
 5. Never release a lease you did not acquire, even though status shows its

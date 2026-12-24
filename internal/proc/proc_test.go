@@ -18,8 +18,10 @@ package proc
 
 import (
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
+	"strconv"
 	"testing"
 )
 
@@ -50,5 +52,35 @@ func TestStartTime(t *testing.T) {
 	}
 	if _, err := r.StartTime(12); err == nil || errors.Is(err, ErrDead) {
 		t.Errorf("malformed stat must not report death: %v", err)
+	}
+}
+
+func TestShellOwner(t *testing.T) {
+	root := t.TempDir()
+	process := func(pid, ppid, flags int, exe string) {
+		t.Helper()
+		dir := filepath.Join(root, strconv.Itoa(pid))
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		stat := fmt.Sprintf("%d (x) S %d 1 1 0 -1 %d 0 0 0 0 0 0 0 0 20 0 1 0 5 0 0\n", pid, ppid, flags)
+		if err := os.WriteFile(filepath.Join(dir, "stat"), []byte(stat), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(exe, filepath.Join(dir, "exe")); err != nil {
+			t.Fatal(err)
+		}
+	}
+	process(20, 1, 0, "/usr/bin/bash")         // the script
+	process(21, 20, 0x400040, "/usr/bin/bash") // $(...)
+	process(22, 21, 0x40, "/usr/bin/bash")     // nested subshell
+	process(30, 20, 0, "/usr/bin/bash")        // a child shell that did exec
+	process(40, 20, 0x40, "/usr/bin/python3")  // a forked worker is not a subshell
+	process(50, 20, 0x40, "/usr/bin/dash (deleted)")
+	r := Reader{Root: root}
+	for pid, want := range map[int]int{20: 20, 21: 20, 22: 20, 30: 30, 40: 40, 50: 20, 99: 99} {
+		if got := r.ShellOwner(pid); got != want {
+			t.Errorf("ShellOwner(%d) = %d, want %d", pid, got, want)
+		}
 	}
 }

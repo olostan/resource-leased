@@ -13,6 +13,10 @@ sweep_interval: 2s
 # Advisory TTL used when a caller gives none.
 default_ttl: 30m
 
+# Usage history for "rlease stats". It stays on this machine.
+# Default: $XDG_STATE_HOME/resource-leased/history.jsonl; set to "" to disable.
+# history_file: ""
+
 resources:
   gpu0:
     description: "RTX 3080 Ti"

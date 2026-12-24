@@ -19,6 +19,7 @@ package lease
 import (
 	"context"
 	"errors"
+	"strings"
 	"sync"
 	"syscall"
 	"testing"
@@ -261,10 +262,10 @@ func TestReclaim(t *testing.T) {
 		t.Fatalf("%+v", x)
 	}
 	var types []string
-	for len(types) < 3 {
+	for len(types) < 4 {
 		types = append(types, (<-events).Type)
 	}
-	if types[0] != "acquire" || types[1] != "reclaim" || types[2] != "acquire" {
+	if strings.Join(types, " ") != "acquire queued reclaim acquire" {
 		t.Fatal(types)
 	}
 

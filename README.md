@@ -39,16 +39,21 @@ rlease release gpu0 --token "$token"
 | `acquire <res> [--use] [--ttl] [--wait] [--owner] [--pid] [--json]` | prints the token; no `--wait` means fail at once |
 | `release <res> [--token \| --pid] [--json]` | idempotent; never releases someone else's lease by pid |
 | `renew <res> [--ttl] [--token \| --pid] [--json]` | new ETA is now + ttl |
-| `status [--json]` | holders, ETAs, queue lengths |
+| `status [--json]` | holders, ETAs, and who is queued |
+| `events` | follow queue and lease events as JSON lines |
+| `stats [--since 24h] [--json]` | usage per resource, use and owner |
 | `daemon` | foreground server |
 
 Exit codes: `0` success, `75` busy or wait timed out, `1` error.
 
-**`--pid` defaults to the parent process of `rlease`**, normally your shell. If
-that process exits, the lease is reclaimed. Wrappers such as `sudo`, `timeout`
-or `xargs` are the parent when they launch `rlease`; pass `--pid` then. So is
-the throwaway subshell of `$(my_function)` if the function calls `rlease`; pass
-`--pid $$` there.
+**`--pid` defaults to the parent process of `rlease`**, normally your shell or
+script; subshells such as `$(...)` and pipelines are skipped. If that process
+exits, the lease is reclaimed. Pass `--pid` when:
+
+- a wrapper such as `sudo`, `timeout`, `env` or `xargs` launches `rlease`, since
+  it is the parent and exits early;
+- a background `( ... ) &` block should own the lease and outlive the script:
+  use `--pid $BASHPID`.
 
 ## Configuration
 
@@ -94,6 +99,39 @@ unloads every loaded model. If the server needs a key, set `LLAMA_API_KEY` with
 The lease does not load or pick the model: your request to the server does.
 Tools that call the server without leasing are not held back, and can reload a
 model while someone else holds a GPU.
+
+## Queue and notifications
+
+`--wait` puts you in a first-come queue. While waiting, the CLI reports your
+place on stderr, and it returns as soon as the lease is yours:
+
+```console
+$ rlease acquire gpu0 --wait 1h && notify-send "gpu0 is yours"
+queued for gpu0: position 2, waiting for "train" on gpu0, est. release in: ~12m 0s
+```
+
+`rlease status` lists the queue, and `rlease events` follows it. Over HTTP, use
+`"progress": true` on acquire, or `GET /v1/events` ([docs/API.md](docs/API.md)).
+
+You keep your place only while the request stays connected: after a timeout you
+join again at the back. For long queues, use a long `--wait` and run the command
+in the background.
+
+## Usage telemetry
+
+Everything stays on your machine; nothing is sent anywhere.
+
+- `rlease stats --since 168h`: leases, time held, average and longest wait,
+  overruns (held past the ETA), reclaimed, rejected (busy, no wait) and gave up
+  (left the queue), per resource, use and owner. Held time is counted when a
+  lease ends.
+- `http://127.0.0.1:17420/metrics`: Prometheus format. Counters restart with the
+  daemon.
+- History: `~/.local/state/resource-leased/history.jsonl` (mode 0600, no lease
+  tokens, rotated at 10 MB, one old file kept). Set `history_file: ""` to
+  disable it.
+
+Give each tool a stable `--owner` so the numbers group well.
 
 ## Service
 

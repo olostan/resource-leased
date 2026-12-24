@@ -52,6 +52,10 @@ sweep_interval: 2s
 # Advisory TTL used when a caller gives none.
 default_ttl: 30m
 
+# Usage history for "rlease stats". It stays on this machine.
+# Default: $XDG_STATE_HOME/resource-leased/history.jsonl; set to "" to disable.
+# history_file: ""
+
 resources:
   gpu0:
     description: "RTX 3080 Ti"
@@ -96,6 +100,7 @@ type Config struct {
 	HTTP          string // empty disables the TCP listener
 	SweepInterval time.Duration
 	DefaultTTL    time.Duration
+	History       string // usage history file; empty disables
 	Resources     map[string]Resource
 }
 
@@ -104,6 +109,7 @@ type file struct {
 	HTTP          *string             `yaml:"http"`
 	SweepInterval string              `yaml:"sweep_interval"`
 	DefaultTTL    string              `yaml:"default_ttl"`
+	History       *string             `yaml:"history_file"`
 	Resources     map[string]Resource `yaml:"resources"`
 }
 
@@ -126,6 +132,19 @@ func DefaultSocket() string {
 		return filepath.Join(dir, "resource-leased.sock")
 	}
 	return "/tmp/resource-leased-" + strconv.Itoa(os.Getuid()) + ".sock"
+}
+
+// DefaultHistory returns the default usage history path.
+func DefaultHistory() string {
+	dir := os.Getenv("XDG_STATE_HOME")
+	if dir == "" {
+		home, err := os.UserHomeDir()
+		if err != nil {
+			return ""
+		}
+		dir = filepath.Join(home, ".local", "state")
+	}
+	return filepath.Join(dir, "resource-leased", "history.jsonl")
 }
 
 // Load reads path. A missing file yields the built-in defaults.
@@ -155,6 +174,13 @@ func Parse(data []byte) (*Config, error) {
 	c := &Config{Socket: f.Socket, HTTP: DefaultHTTPAddr, Resources: f.Resources}
 	if c.Socket == "" {
 		c.Socket = DefaultSocket()
+	}
+	c.History = DefaultHistory()
+	if f.History != nil {
+		c.History = *f.History
+	}
+	if c.History != "" && !filepath.IsAbs(c.History) {
+		return nil, fmt.Errorf("history_file must be an absolute path or empty, got %q", c.History)
 	}
 	if f.HTTP != nil {
 		c.HTTP = *f.HTTP
