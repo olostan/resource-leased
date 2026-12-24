@@ -1,0 +1,383 @@
+// Copyright 2026 Valentyn Shybanov
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+//
+// SPDX-License-Identifier: Apache-2.0
+
+// Command resource-leased is both the lease daemon and its CLI client.
+package main
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"flag"
+	"fmt"
+	"io"
+	"log"
+	"os"
+	"os/signal"
+	"path/filepath"
+	"sort"
+	"strconv"
+	"syscall"
+	"text/tabwriter"
+	"time"
+
+	"github.com/olostan/resource-leased/internal/client"
+	"github.com/olostan/resource-leased/internal/config"
+	"github.com/olostan/resource-leased/internal/install"
+	"github.com/olostan/resource-leased/internal/lease"
+	"github.com/olostan/resource-leased/internal/proc"
+	"github.com/olostan/resource-leased/internal/server"
+)
+
+const (
+	exitOK    = 0
+	exitError = 1
+	exitBusy  = 75 // EX_TEMPFAIL
+)
+
+const usage = `usage: rlease <command> [flags]
+
+  acquire <resource> [--ttl 30m] [--wait 5m] [--owner name] [--pid N] [--json]
+  release <resource> [--token ID | --pid N] [--json]
+  renew   <resource> [--ttl 20m] [--token ID | --pid N] [--json]
+  status  [--json]
+  daemon     run the server in the foreground
+  install    install the binary, config and systemd --user service
+  uninstall  remove them (keeps the config)
+
+Common flags: --config FILE, --socket PATH (or $RLEASE_CONFIG, $RLEASE_SOCKET).
+--pid defaults to the parent process (your shell): the lease is reclaimed when
+that process exits.
+Exit codes: 0 success, 75 busy or wait timed out, 1 error.
+`
+
+type app struct {
+	stdout, stderr io.Writer
+	ppid           int
+}
+
+func main() {
+	a := app{stdout: os.Stdout, stderr: os.Stderr, ppid: os.Getppid()}
+	os.Exit(a.run(os.Args[1:]))
+}
+
+type options struct {
+	resource, config, socket, owner, token string
+	ttl, wait                              time.Duration
+	pid                                    int
+	json                                   bool
+}
+
+// parse accepts flags before and after the resource name.
+func (a app) parse(cmd string, args []string) (options, error) {
+	var o options
+	fs := flag.NewFlagSet(cmd, flag.ContinueOnError)
+	fs.SetOutput(a.stderr)
+	fs.StringVar(&o.config, "config", config.Path(), "config file")
+	fs.StringVar(&o.socket, "socket", os.Getenv("RLEASE_SOCKET"), "daemon socket")
+	needsResource := cmd == "acquire" || cmd == "release" || cmd == "renew"
+	if needsResource {
+		fs.IntVar(&o.pid, "pid", 0, "owner process (default: parent process)")
+	}
+	switch cmd {
+	case "acquire":
+		fs.DurationVar(&o.ttl, "ttl", 0, "expected duration (advisory)")
+		fs.DurationVar(&o.wait, "wait", 0, "how long to wait if busy")
+		fs.StringVar(&o.owner, "owner", "", "label shown to others")
+	case "renew":
+		fs.DurationVar(&o.ttl, "ttl", 0, "expected duration from now")
+		fs.StringVar(&o.token, "token", "", "lease id")
+	case "release":
+		fs.StringVar(&o.token, "token", "", "lease id")
+	}
+	if needsResource || cmd == "status" {
+		fs.BoolVar(&o.json, "json", false, "JSON output")
+	}
+	var positional []string
+	for {
+		if err := fs.Parse(args); err != nil {
+			return o, err
+		}
+		if fs.NArg() == 0 {
+			break
+		}
+		positional = append(positional, fs.Arg(0))
+		args = fs.Args()[1:]
+	}
+	want := 0
+	if needsResource {
+		want = 1
+	}
+	if len(positional) != want {
+		return o, fmt.Errorf("%s: expected %d argument(s), got %q", cmd, want, positional)
+	}
+	if needsResource {
+		o.resource = positional[0]
+		set := map[string]bool{}
+		fs.Visit(func(f *flag.Flag) { set[f.Name] = true })
+		// An empty token or a zero pid usually means an unset shell variable.
+		// Falling back to the parent's pid could release the wrong lease.
+		if (set["token"] && o.token == "") || (set["pid"] && o.pid <= 0) {
+			return o, errors.New("--token and --pid must not be empty")
+		}
+		if o.token == "" && o.pid == 0 {
+			if a.ppid <= 1 {
+				return o, errors.New("parent process is init; pass --pid")
+			}
+			o.pid = a.ppid
+		}
+	}
+	return o, nil
+}
+
+func (a app) run(args []string) int {
+	if len(args) == 0 {
+		fmt.Fprint(a.stderr, usage)
+		return exitError
+	}
+	cmd := args[0]
+	switch cmd {
+	case "help", "-h", "--help":
+		fmt.Fprint(a.stdout, usage)
+		return exitOK
+	case "acquire", "release", "renew", "status", "daemon", "install", "uninstall":
+	default:
+		fmt.Fprintf(a.stderr, "unknown command %q\n%s", cmd, usage)
+		return exitError
+	}
+	o, err := a.parse(cmd, args[1:])
+	if errors.Is(err, flag.ErrHelp) {
+		return exitOK
+	}
+	code := exitError
+	if err == nil {
+		code, err = a.command(cmd, o)
+	}
+	if err != nil {
+		fmt.Fprintln(a.stderr, "rlease:", err)
+	}
+	return code
+}
+
+func (a app) command(cmd string, o options) (int, error) {
+	cfg, err := config.Load(o.config)
+	if err != nil {
+		// uninstall must work even with a broken config.
+		if cmd != "uninstall" {
+			return exitError, err
+		}
+		cfg, _ = config.Parse([]byte(config.Default))
+	}
+	if o.socket != "" {
+		cfg.Socket = o.socket
+	} else {
+		cfg.Socket = fallbackSocket(cfg.Socket)
+	}
+	c := client.New(cfg.Socket)
+
+	switch cmd {
+	case "daemon":
+		return a.daemon(cfg)
+	case "install", "uninstall":
+		return a.install(cmd, o.config, c)
+	case "status":
+		return a.status(c, o)
+	}
+
+	var path string
+	var body any
+	ttl, wait := "", ""
+	if o.ttl != 0 {
+		ttl = o.ttl.String()
+	}
+	if o.wait != 0 {
+		wait = o.wait.String()
+	}
+	switch cmd {
+	case "acquire":
+		if o.owner == "" {
+			o.owner = defaultOwner()
+		}
+		path, body = "/v1/acquire", server.AcquireRequest{Resource: o.resource, TTL: ttl, Wait: wait, Owner: o.owner, PID: o.pid}
+	case "release":
+		path, body = "/v1/release", server.ReleaseRequest{Resource: o.resource, Token: o.token, PID: o.pid}
+	case "renew":
+		path, body = "/v1/renew", server.RenewRequest{Resource: o.resource, TTL: ttl, Token: o.token, PID: o.pid}
+	}
+	resp, err := c.Post(context.Background(), path, body)
+	if err != nil {
+		return exitError, err
+	}
+	return a.report(cmd, o, resp)
+}
+
+func (a app) report(cmd string, o options, r server.Response) (int, error) {
+	code := exitOK
+	switch r.Error {
+	case "":
+	case "busy":
+		code = exitBusy
+	default:
+		code = exitError
+	}
+	if o.json {
+		return code, json.NewEncoder(a.stdout).Encode(r)
+	}
+	switch {
+	case r.Error == "busy":
+		l := r.Lease
+		return code, fmt.Errorf("%s is busy: owner=%q pid=%d lease=%s started=%s expires=%s, %s",
+			l.Resource, l.Owner, l.PID, l.ID, l.StartedAt.Format(time.RFC3339), l.ExpiresAt.Format(time.RFC3339), eta(l.RemainingSeconds))
+	case r.Error != "":
+		return code, errors.New(r.Message)
+	case cmd == "acquire":
+		// Only the token goes to stdout: token=$(rlease acquire gpu0)
+		fmt.Fprintln(a.stdout, r.Lease.ID)
+		fmt.Fprintf(a.stderr, "acquired %s for pid %d, %s\n", r.Lease.Resource, r.Lease.PID, eta(r.Lease.RemainingSeconds))
+		keys := make([]string, 0, len(r.Env))
+		for k := range r.Env {
+			keys = append(keys, k)
+		}
+		sort.Strings(keys)
+		for _, k := range keys {
+			fmt.Fprintf(a.stderr, "env hint: %s=%s\n", k, r.Env[k])
+		}
+	case cmd == "release":
+		if r.Released != nil && *r.Released {
+			fmt.Fprintf(a.stdout, "released %s\n", o.resource)
+		} else {
+			fmt.Fprintf(a.stdout, "nothing to release: you do not hold %s\n", o.resource)
+		}
+	case cmd == "renew":
+		fmt.Fprintf(a.stdout, "renewed %s, %s\n", r.Lease.Resource, eta(r.Lease.RemainingSeconds))
+	}
+	return code, nil
+}
+
+func (a app) status(c *client.Client, o options) (int, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	st, err := c.Status(ctx)
+	if err != nil {
+		return exitError, err
+	}
+	if o.json {
+		return exitOK, json.NewEncoder(a.stdout).Encode(st)
+	}
+	w := tabwriter.NewWriter(a.stdout, 0, 4, 2, ' ', 0)
+	fmt.Fprintln(w, "RESOURCE\tSTATE\tOWNER\tPID\tLEASE\tWAITING\tETA\tDESCRIPTION")
+	for _, r := range st.Resources {
+		state, owner, pid, id, when := "free", "-", "-", "-", "-"
+		if l := r.Lease; l != nil {
+			state, owner, id, when = "busy", strconv.Quote(l.Owner), l.ID, eta(l.RemainingSeconds)
+			if l.PID > 0 {
+				pid = strconv.Itoa(l.PID)
+			}
+		}
+		fmt.Fprintf(w, "%s\t%s\t%s\t%s\t%s\t%d\t%s\t%s\n", r.Name, state, owner, pid, id, r.Waiters, when, r.Description)
+	}
+	return exitOK, w.Flush()
+}
+
+func (a app) daemon(cfg *config.Config) (int, error) {
+	log.SetFlags(0) // journald adds timestamps
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	if err := server.Serve(ctx, cfg, lease.NewManager(cfg, proc.New())); err != nil {
+		return exitError, err
+	}
+	return exitOK, nil
+}
+
+func (a app) install(cmd, cfgPath string, c *client.Client) (int, error) {
+	home, err := os.UserHomeDir()
+	if err != nil {
+		return exitError, err
+	}
+	exe, err := os.Executable()
+	if err != nil {
+		return exitError, err
+	}
+	if cfgPath, err = filepath.Abs(cfgPath); err != nil {
+		return exitError, err
+	}
+	i := &install.Installer{
+		Home: home, UnitDir: install.UnitDir(home), ConfigPath: cfgPath, Source: exe,
+		Out: a.stdout, Systemctl: install.Systemctl,
+		ActiveLeases: func() (n int) {
+			ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+			defer cancel()
+			st, _ := c.Status(ctx)
+			for _, r := range st.Resources {
+				if r.Busy {
+					n++
+				}
+			}
+			return n
+		},
+	}
+	if cmd == "install" {
+		err = i.Install()
+	} else {
+		err = i.Uninstall()
+	}
+	if err != nil {
+		return exitError, err
+	}
+	return exitOK, nil
+}
+
+// fallbackSocket finds the daemon from environments without XDG_RUNTIME_DIR
+// (cron, some agent sandboxes).
+func fallbackSocket(path string) string {
+	if os.Getenv("XDG_RUNTIME_DIR") != "" || path != config.DefaultSocket() {
+		return path
+	}
+	p := fmt.Sprintf("/run/user/%d/resource-leased.sock", os.Getuid())
+	if _, err := os.Lstat(p); err == nil {
+		return p
+	}
+	return path
+}
+
+func defaultOwner() string {
+	user := os.Getenv("USER")
+	dir, err := os.Getwd()
+	if err != nil {
+		return user
+	}
+	return user + ":" + filepath.Base(dir)
+}
+
+// eta renders the advisory remaining time.
+func eta(seconds int64) string {
+	d := time.Duration(seconds) * time.Second
+	if d < 0 {
+		return "overdue by " + human(-d)
+	}
+	return "est. release in: ~" + human(d)
+}
+
+func human(d time.Duration) string {
+	h, m, s := int(d.Hours()), int(d.Minutes())%60, int(d.Seconds())%60
+	switch {
+	case h > 0:
+		return fmt.Sprintf("%dh %dm", h, m)
+	case m > 0:
+		return fmt.Sprintf("%dm %ds", m, s)
+	}
+	return fmt.Sprintf("%ds", s)
+}

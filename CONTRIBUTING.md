@@ -1,0 +1,38 @@
+# Contributing
+
+Bug reports and pull requests are welcome. For anything larger than a small fix,
+please open an issue first so we can agree on the approach.
+
+## Development
+
+Requires Linux and Go 1.22 or later.
+
+```sh
+make test    # go vet and go test -race
+make build   # static binary in bin/
+```
+
+To try a change without touching an installed daemon, give it its own socket
+and turn the TCP listener off:
+
+```sh
+printf 'http: ""\nsocket: /tmp/rl-dev.sock\nresources: {gpu0: {}}\n' > /tmp/rl-dev.yaml
+bin/resource-leased daemon --config /tmp/rl-dev.yaml
+bin/resource-leased status --config /tmp/rl-dev.yaml
+```
+
+## Guidelines
+
+- Run `gofmt` and `make test` before opening a pull request.
+- **Tests must be hermetic:** run no external programs and connect only to
+  servers the test starts itself. Inject side effects (see `lease.Prober` and
+  `install.Installer`). Never touch the real systemd session or home directory.
+- Keep the daemon small and dependencies few.
+- Update `docs/API.md` and `AGENTS.md` when behaviour changes.
+- New source files start with the same license header as the existing ones.
+
+## License
+
+Unless you state otherwise, contributions you submit are licensed under the
+[Apache License 2.0](LICENSE), as described in section 5 of that license. No
+separate contributor agreement is required.

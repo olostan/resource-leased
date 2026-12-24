@@ -1,0 +1,26 @@
+# resource-leased configuration
+
+# Localhost HTTP API. Only 127.0.0.1 is accepted; set to "" to disable.
+http: "127.0.0.1:17420"
+
+# Unix socket. Default: $XDG_RUNTIME_DIR/resource-leased.sock,
+# or /tmp/resource-leased-$UID.sock.
+# socket: ""
+
+# How often lease owners are checked for liveness.
+sweep_interval: 2s
+
+# Advisory TTL used when a caller gives none.
+default_ttl: 30m
+
+resources:
+  gpu0:
+    description: "RTX 3080 Ti"
+    aliases: [3080ti]
+    env:
+      CUDA_VISIBLE_DEVICES: "0"
+  gpu1:
+    description: "RTX 3060"
+    aliases: ["3060"]
+    env:
+      CUDA_VISIBLE_DEVICES: "1"
