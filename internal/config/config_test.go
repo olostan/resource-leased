@@ -19,6 +19,7 @@ package config
 import (
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 )
 
@@ -39,15 +40,33 @@ func TestParse(t *testing.T) {
 		t.Fatalf("empty http must disable: %+v, %v", c, err)
 	}
 	for name, in := range map[string]string{
-		"non-loopback":  "http: 0.0.0.0:1\nresources: {a: {}}",
-		"unknown key":   "htp: x\nresources: {a: {}}",
-		"no resources":  "http: ''",
-		"alias clash":   "resources: {a: {}, b: {aliases: [a]}}",
-		"bad duration":  "default_ttl: soon\nresources: {a: {}}",
-		"zero interval": "sweep_interval: 0s\nresources: {a: {}}",
+		"non-loopback":   "http: 0.0.0.0:1\nresources: {a: {}}",
+		"unknown key":    "htp: x\nresources: {a: {}}",
+		"no resources":   "http: ''",
+		"alias clash":    "resources: {a: {}, b: {aliases: [a]}}",
+		"bad duration":   "default_ttl: soon\nresources: {a: {}}",
+		"zero interval":  "sweep_interval: 0s\nresources: {a: {}}",
+		"unknown member": "resources: {a: {requires: [x]}}",
+		"nested":         "resources: {a: {}, b: {requires: [a]}, c: {requires: [b]}}",
+		"self":           "resources: {a: {requires: [a]}}",
+		"twice":          "resources: {a: {aliases: [z]}, b: {requires: [a, z]}}",
+		"bad shared_by":  "resources: {a: {shared_by: owner}}",
+		"lone unload":    "resources: {a: {unload: [x]}}",
 	} {
 		if _, err := Parse([]byte(in)); err == nil {
 			t.Errorf("%s: expected error", name)
 		}
+	}
+}
+
+// The commented llm example must work once uncommented.
+func TestCompositeExample(t *testing.T) {
+	_, block, ok := strings.Cut(Default, "  # llm:\n")
+	if !ok {
+		t.Fatal("example missing")
+	}
+	c, err := Parse([]byte(Default + "  llm:\n" + strings.ReplaceAll(block, "  #   ", "    ")))
+	if err != nil || len(c.Resources["llm"].Requires) != 2 || len(c.Resources["llm"].Unload) != 4 {
+		t.Fatalf("%+v %v", c, err)
 	}
 }

@@ -30,11 +30,17 @@ curl -s --unix-socket $S http://localhost/v1/status
 
 `remaining_seconds` is negative when overdue; the lease is still held.
 
+`leases` lists every lease using that hardware, so a lease on `llm` also appears
+under `gpu0`; `lease` is the one expected to last longest. Each lease names the
+`resource` it was taken on and its `use`. `requires` and `shared` describe the
+configuration.
+
 ## POST /v1/acquire
 
 | Field | Meaning |
 |---|---|
 | `resource` | name or alias (required) |
+| `use` | what it is for, e.g. a model name: up to 128 of `A-Za-z0-9._:/+-`. Equal values share a `shared_by: use` resource |
 | `pid` | owner process; required unless `hold_connection` |
 | `ttl` | advisory ETA, counted from the grant; default `default_ttl` |
 | `wait` | queue (FIFO) for up to this long; default no wait |
@@ -47,7 +53,11 @@ curl -s --unix-socket $S http://localhost/v1/acquire \
 ```
 
 `200`: `{"acquired":true,"lease":{...},"env":{...}}`
-`409`: `{"error":"busy","message":"...","lease":{the holder's},"waiters":1}`
+`409`: `{"error":"busy","message":"...","lease":{...},"holders":2,"waiters":1}`,
+where `lease` is the blocking lease expected to last longest (it may be on
+another resource that shares hardware), `holders` counts the blocking leases
+and `waiters` the queued requests for the same hardware.
+`502`: `{"error":"unload_failed"}`: an `unload` command failed; nothing is held.
 
 Closing the connection while waiting withdraws the request.
 
@@ -72,7 +82,9 @@ curl -s --unix-socket $S http://localhost/v1/release -d "{\"resource\":\"gpu0\",
 ```
 
 Always `200` for a known resource: `{"released":true}`, or `{"released":false}`
-if the caller holds nothing there.
+if the caller holds nothing there. Release on the resource you acquired (`llm`,
+not `gpu0`). By `pid`, all of that process's leases on it are released; renew
+by `pid` likewise renews all of them.
 
 ## POST /v1/renew
 
@@ -102,4 +114,5 @@ curl -sN --unix-socket $S http://localhost/v1/events
 | 404 | `unknown_resource` |
 | 405 | `invalid` |
 | 409 | `busy`, `not_holder` |
+| 502 | `unload_failed` |
 | 503 | `shutting_down` |

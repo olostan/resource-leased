@@ -36,7 +36,7 @@ rlease release gpu0 --token "$token"
 
 | Command | Notes |
 |---|---|
-| `acquire <res> [--ttl] [--wait] [--owner] [--pid] [--json]` | prints the token; no `--wait` means fail at once |
+| `acquire <res> [--use] [--ttl] [--wait] [--owner] [--pid] [--json]` | prints the token; no `--wait` means fail at once |
 | `release <res> [--token \| --pid] [--json]` | idempotent; never releases someone else's lease by pid |
 | `renew <res> [--ttl] [--token \| --pid] [--json]` | new ETA is now + ttl |
 | `status [--json]` | holders, ETAs, queue lengths |
@@ -46,7 +46,9 @@ Exit codes: `0` success, `75` busy or wait timed out, `1` error.
 
 **`--pid` defaults to the parent process of `rlease`**, normally your shell. If
 that process exits, the lease is reclaimed. Wrappers such as `sudo`, `timeout`
-or `xargs` are the parent when they launch `rlease`; pass `--pid` then.
+or `xargs` are the parent when they launch `rlease`; pass `--pid` then. So is
+the throwaway subshell of `$(my_function)` if the function calls `rlease`; pass
+`--pid $$` there.
 
 ## Configuration
 
@@ -55,6 +57,43 @@ or `xargs` are the parent when they launch `rlease`; pass `--pid` then.
 names are rejected. `env` is only a hint returned to callers; check the GPU
 numbering against `nvidia-smi -L` (set `CUDA_DEVICE_ORDER=PCI_BUS_ID` to make
 CUDA use the same order). Restart the service after editing.
+
+## Model servers: several resources, shared by use
+
+A model that spans both GPUs, used by several tools at once:
+
+```yaml
+resources:
+  # gpu0 and gpu1 as above, plus:
+  llm:
+    requires: [gpu0, gpu1]
+    shared_by: use
+    unload: ["/usr/bin/python3", "-I", "/home/you/.config/resource-leased/llama-unload.py", "http://127.0.0.1:8080"]
+```
+
+```sh
+rlease acquire llm --use qwen4 --ttl 5m
+```
+
+- **`requires`** takes all listed resources at once, or none. A lease on `llm`
+  makes `gpu0` and `gpu1` busy, and a lease on either GPU blocks `llm`.
+- **`shared_by: use`** lets leases with the same `--use` run side by side. A
+  different value waits. Without `--use` the lease is exclusive.
+- **Fairness:** one first-come queue covers all resources. Once someone waits
+  for a GPU, later `qwen4` users queue behind them.
+- **`unload`** runs before `gpu0` or `gpu1` is granted to anyone not leasing
+  `llm`, because releasing a lease does not unload a model. If it fails or takes
+  over 60s, the acquire fails and nothing is held. It runs with the daemon's
+  environment plus `RLEASE_RESOURCE` and `RLEASE_COMPOSITE`, without a shell.
+
+For llama.cpp in router mode, copy
+[configs/llama-unload.py](configs/llama-unload.py) to the path in `unload`. It
+unloads every loaded model. If the server needs a key, set `LLAMA_API_KEY` with
+`systemctl --user edit resource-leased`.
+
+The lease does not load or pick the model: your request to the server does.
+Tools that call the server without leasing are not held back, and can reload a
+model while someone else holds a GPU.
 
 ## Service
 
@@ -71,6 +110,8 @@ loginctl enable-linger "$USER"               # keep running while logged out
   owners keep working. Check `rlease status` first. `install` will not restart
   a daemon that has active leases.
 - Not a security boundary: status and busy replies include tokens.
+- A process that holds a shared lease and asks for another may wait behind a
+  queued request that is itself waiting for the first. Ask once per unit of work.
 - Holding two resources and waiting can deadlock. Acquire in a fixed order, or
   use `--wait` with a finite duration (there is no infinite wait).
 - PIDs are read from the daemon's `/proc`. A process in a container or another

@@ -50,7 +50,7 @@ const (
 
 const usage = `usage: rlease <command> [flags]
 
-  acquire <resource> [--ttl 30m] [--wait 5m] [--owner name] [--pid N] [--json]
+  acquire <resource> [--use what] [--ttl 30m] [--wait 5m] [--owner name] [--pid N] [--json]
   release <resource> [--token ID | --pid N] [--json]
   renew   <resource> [--ttl 20m] [--token ID | --pid N] [--json]
   status  [--json]
@@ -75,10 +75,10 @@ func main() {
 }
 
 type options struct {
-	resource, config, socket, owner, token string
-	ttl, wait                              time.Duration
-	pid                                    int
-	json                                   bool
+	resource, config, socket, owner, token, use string
+	ttl, wait                                   time.Duration
+	pid                                         int
+	json                                        bool
 }
 
 // parse accepts flags before and after the resource name.
@@ -97,6 +97,7 @@ func (a app) parse(cmd string, args []string) (options, error) {
 		fs.DurationVar(&o.ttl, "ttl", 0, "expected duration (advisory)")
 		fs.DurationVar(&o.wait, "wait", 0, "how long to wait if busy")
 		fs.StringVar(&o.owner, "owner", "", "label shown to others")
+		fs.StringVar(&o.use, "use", "", "what it is for, e.g. a model; shared resources admit equal values together")
 	case "renew":
 		fs.DurationVar(&o.ttl, "ttl", 0, "expected duration from now")
 		fs.StringVar(&o.token, "token", "", "lease id")
@@ -211,7 +212,7 @@ func (a app) command(cmd string, o options) (int, error) {
 		if o.owner == "" {
 			o.owner = defaultOwner()
 		}
-		path, body = "/v1/acquire", server.AcquireRequest{Resource: o.resource, TTL: ttl, Wait: wait, Owner: o.owner, PID: o.pid}
+		path, body = "/v1/acquire", server.AcquireRequest{Resource: o.resource, Use: o.use, TTL: ttl, Wait: wait, Owner: o.owner, PID: o.pid}
 	case "release":
 		path, body = "/v1/release", server.ReleaseRequest{Resource: o.resource, Token: o.token, PID: o.pid}
 	case "renew":
@@ -239,8 +240,12 @@ func (a app) report(cmd string, o options, r server.Response) (int, error) {
 	switch {
 	case r.Error == "busy":
 		l := r.Lease
-		return code, fmt.Errorf("%s is busy: owner=%q pid=%d lease=%s started=%s expires=%s, %s",
-			l.Resource, l.Owner, l.PID, l.ID, l.StartedAt.Format(time.RFC3339), l.ExpiresAt.Format(time.RFC3339), eta(l.RemainingSeconds))
+		held := l.Resource
+		if l.Use != "" {
+			held += " use=" + l.Use
+		}
+		return code, fmt.Errorf("%s is busy: held=%s owner=%q pid=%d lease=%s holders=%d started=%s expires=%s, %s",
+			o.resource, held, l.Owner, l.PID, l.ID, r.Holders, l.StartedAt.Format(time.RFC3339), l.ExpiresAt.Format(time.RFC3339), eta(l.RemainingSeconds))
 	case r.Error != "":
 		return code, errors.New(r.Message)
 	case cmd == "acquire":
@@ -278,16 +283,22 @@ func (a app) status(c *client.Client, o options) (int, error) {
 		return exitOK, json.NewEncoder(a.stdout).Encode(st)
 	}
 	w := tabwriter.NewWriter(a.stdout, 0, 4, 2, ' ', 0)
-	fmt.Fprintln(w, "RESOURCE\tSTATE\tOWNER\tPID\tLEASE\tWAITING\tETA\tDESCRIPTION")
+	fmt.Fprintln(w, "RESOURCE\tSTATE\tHELD AS\tOWNER\tPID\tLEASE\tWAITING\tETA\tDESCRIPTION")
 	for _, r := range st.Resources {
-		state, owner, pid, id, when := "free", "-", "-", "-", "-"
+		state, as, owner, pid, id, when := "free", "-", "-", "-", "-", "-"
 		if l := r.Lease; l != nil {
-			state, owner, id, when = "busy", strconv.Quote(l.Owner), l.ID, eta(l.RemainingSeconds)
+			state, as, owner, id, when = "busy", l.Resource, strconv.Quote(l.Owner), l.ID, eta(l.RemainingSeconds)
+			if l.Use != "" {
+				as += ":" + l.Use
+			}
+			if n := len(r.Leases); n > 1 {
+				owner += fmt.Sprintf(" +%d", n-1)
+			}
 			if l.PID > 0 {
 				pid = strconv.Itoa(l.PID)
 			}
 		}
-		fmt.Fprintf(w, "%s\t%s\t%s\t%s\t%s\t%d\t%s\t%s\n", r.Name, state, owner, pid, id, r.Waiters, when, r.Description)
+		fmt.Fprintf(w, "%s\t%s\t%s\t%s\t%s\t%s\t%d\t%s\t%s\n", r.Name, state, as, owner, pid, id, r.Waiters, when, r.Description)
 	}
 	return exitOK, w.Flush()
 }
@@ -317,16 +328,20 @@ func (a app) install(cmd, cfgPath string, c *client.Client) (int, error) {
 	i := &install.Installer{
 		Home: home, UnitDir: install.UnitDir(home), ConfigPath: cfgPath, Source: exe,
 		Out: a.stdout, Systemctl: install.Systemctl,
-		ActiveLeases: func() (n int) {
+		ActiveLeases: func() int {
 			ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 			defer cancel()
 			st, _ := c.Status(ctx)
+			ids := map[string]bool{}
 			for _, r := range st.Resources {
-				if r.Busy {
-					n++
+				for _, l := range r.Leases {
+					ids[l.ID] = true
+				}
+				if r.Lease != nil { // daemons before shared leases
+					ids[r.Lease.ID] = true
 				}
 			}
-			return n
+			return len(ids)
 		},
 	}
 	if cmd == "install" {

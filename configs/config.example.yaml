@@ -24,3 +24,12 @@ resources:
     aliases: ["3060"]
     env:
       CUDA_VISIBLE_DEVICES: "1"
+
+  # A model server that spans both GPUs. Uncomment to use:
+  #   rlease acquire llm --use qwen4 --ttl 5m
+  # llm:
+  #   description: "llama.cpp router"
+  #   requires: [gpu0, gpu1]   # taken together, all or nothing
+  #   shared_by: use           # holders with the same --use run side by side
+  #   # Run before gpu0/gpu1 goes to anyone else (copy configs/llama-unload.py).
+  #   unload: ["/usr/bin/python3", "-I", "/path/to/llama-unload.py", "http://127.0.0.1:8080"]

@@ -13,6 +13,17 @@ bash -c '
 '
 ```
 
+## Using the local model server
+
+If `rlease status` lists `llm`, lease it with the model name around your calls:
+
+```bash
+token=$(rlease acquire llm --pid $$ --use qwen4 --ttl 5m --wait 8m --owner "agent:myproject")
+```
+
+Others using the same model share it. Release on `llm` when done. Keep the token
+and the calls in one shell command (see rule 1).
+
 ## Rules
 
 1. **The lease dies with its owner process.** If your tool runs each command in

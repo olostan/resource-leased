@@ -9,4 +9,5 @@ Only the latest `main` is supported.
 Leases are cooperative, not an access control: any local process that can reach
 the API can see lease tokens and release leases. That is by design. In scope are
 things such as access by other users to the Unix socket, a web page reaching the
-localhost API, or `install` writing outside its intended paths.
+localhost API, a caller influencing what an `unload` command executes, or
+`install` writing outside its intended paths.

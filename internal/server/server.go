@@ -34,6 +34,7 @@ import (
 // AcquireRequest is the body of POST /v1/acquire.
 type AcquireRequest struct {
 	Resource       string `json:"resource"`
+	Use            string `json:"use,omitempty"`
 	TTL            string `json:"ttl,omitempty"`
 	Wait           string `json:"wait,omitempty"`
 	Owner          string `json:"owner,omitempty"`
@@ -62,8 +63,9 @@ type Response struct {
 	Released *bool             `json:"released,omitempty"`
 	Lease    *lease.Lease      `json:"lease,omitempty"` // yours, or the holder's when busy
 	Env      map[string]string `json:"env,omitempty"`
+	Holders  int               `json:"holders,omitempty"` // busy: how many leases block you
 	Waiters  int               `json:"waiters,omitempty"`
-	Error    string            `json:"error,omitempty"` // busy, not_holder, unknown_resource, invalid, shutting_down
+	Error    string            `json:"error,omitempty"` // busy, not_holder, unknown_resource, invalid, unload_failed, shutting_down
 	Message  string            `json:"message,omitempty"`
 }
 
@@ -152,7 +154,7 @@ func acquire(m *lease.Manager, w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	l, err := m.Acquire(r.Context(), lease.Request{
-		Resource: q.Resource, Owner: q.Owner, PID: q.PID, Hold: q.HoldConnection, TTL: ttl, Wait: wait,
+		Resource: q.Resource, Use: q.Use, Owner: q.Owner, PID: q.PID, Hold: q.HoldConnection, TTL: ttl, Wait: wait,
 	})
 	if err != nil {
 		fail(w, err)
@@ -250,12 +252,15 @@ func fail(w http.ResponseWriter, err error) {
 	switch {
 	case errors.As(err, &busy):
 		code, resp.Error, resp.Lease, resp.Waiters = http.StatusConflict, "busy", &busy.Holder, busy.Waiters
+		resp.Holders = busy.Holders
 	case errors.Is(err, lease.ErrNotHolder):
 		code, resp.Error = http.StatusConflict, "not_holder"
 	case errors.Is(err, lease.ErrUnknownResource):
 		code, resp.Error = http.StatusNotFound, "unknown_resource"
 	case errors.Is(err, lease.ErrInvalid):
 		code, resp.Error = http.StatusBadRequest, "invalid"
+	case errors.Is(err, lease.ErrUnload):
+		code, resp.Error = http.StatusBadGateway, "unload_failed"
 	case errors.Is(err, context.Canceled):
 		code, resp.Error, resp.Message = http.StatusServiceUnavailable, "shutting_down", "daemon is shutting down"
 	default:

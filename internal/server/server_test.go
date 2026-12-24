@@ -203,3 +203,34 @@ func TestUnixSocket(t *testing.T) {
 		t.Fatal("must not delete a regular file")
 	}
 }
+
+func TestSharedUseAndUnloadFailure(t *testing.T) {
+	cfg, err := config.Parse([]byte("resources: {gpu0: {}, llm: {requires: [gpu0], shared_by: use, unload: [x]}}"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	m := lease.NewManager(cfg, alive{})
+	m.RunUnload = func(context.Context, []string, []string) error { return io.ErrUnexpectedEOF }
+	s := httptest.NewServer(server.Handler(m))
+	defer s.Close()
+	c := &client.Client{HTTP: s.Client(), Base: s.URL}
+	ctx := context.Background()
+
+	for _, pid := range []int{1, 2} {
+		got, err := c.Post(ctx, "/v1/acquire", server.AcquireRequest{Resource: "llm", Use: "qwen4", PID: pid})
+		if err != nil || !got.Acquired || got.Lease.Use != "qwen4" {
+			t.Fatalf("%+v %v", got, err)
+		}
+	}
+	busy, _ := c.Post(ctx, "/v1/acquire", server.AcquireRequest{Resource: "gpu0", PID: 3})
+	if busy.Error != "busy" || busy.Holders != 2 || busy.Lease.Resource != "llm" {
+		t.Fatalf("%+v", busy)
+	}
+	for _, pid := range []int{1, 2} {
+		c.Post(ctx, "/v1/release", server.ReleaseRequest{Resource: "llm", PID: pid})
+	}
+	failed, _ := c.Post(ctx, "/v1/acquire", server.AcquireRequest{Resource: "gpu0", PID: 3})
+	if failed.Error != "unload_failed" || failed.Acquired {
+		t.Fatalf("%+v", failed)
+	}
+}
