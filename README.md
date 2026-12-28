@@ -12,6 +12,26 @@ asking. A TTL is an **estimate shown to others** and never expires a lease.
 A lease ends when it is released, when its owner process exits, or (for
 stream-bound leases) when its connection closes.
 
+## Client libraries
+
+```python
+import rlease                      # pip install rlease (after the first release)
+
+with rlease.lease("llm", use="qwen4", wait="5m") as held:
+    ...                            # call the model
+```
+
+```go
+lease, err := rlease.New().Acquire(ctx, rlease.Request{Resource: "llm", Use: "qwen4", Wait: 5 * time.Minute})
+if err != nil {
+    return err                     // errors.Is(err, rlease.ErrBusy): try later
+}
+defer lease.Release()
+```
+
+See [clients/python](clients/python/README.md) and the
+[Go package](rlease/rlease.go) (`go get github.com/olostan/resource-leased/rlease`).
+
 ## Quickstart
 
 Linux only; needs Go 1.22+ and a systemd user session for `install`.

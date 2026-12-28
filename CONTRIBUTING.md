@@ -5,10 +5,14 @@ please open an issue first so we can agree on the approach.
 
 ## Development
 
-Requires Linux and Go 1.22 or later.
+Requires Linux, Go 1.22 or later and Python 3.10 or later.
+
+Clients live in `rlease/` (Go) and `clients/python/`. A protocol change updates
+them in the same pull request. Releasing is described in
+[docs/PUBLISHING.md](docs/PUBLISHING.md).
 
 ```sh
-make test    # go vet and go test -race
+make test    # go vet, go test -race and the Python tests
 make build   # static binary in bin/
 ```
 
