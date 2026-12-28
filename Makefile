@@ -24,6 +24,7 @@ build:
 test:
 	go vet ./...
 	go test -race -count=1 ./...
+	PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s clients/python/tests
 
 install: build
 	$(BIN) install

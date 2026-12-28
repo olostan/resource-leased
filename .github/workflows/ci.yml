@@ -13,7 +13,23 @@ jobs:
       - uses: actions/setup-go@v6
         with:
           go-version-file: go.mod
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.10" # the oldest the Python client supports
       - name: gofmt
         run: test -z "$(gofmt -l .)"
       - run: make test
       - run: make build
+      - name: Python client against a real daemon
+        run: |
+          dir=$(mktemp -d)
+          printf 'http: ""\nsocket: %s/s.sock\nhistory_file: ""\nresources:\n  gpu0: {}\n  llm: {requires: [gpu0], shared_by: use}\n' "$dir" > "$dir/config.yaml"
+          bin/resource-leased daemon --config "$dir/config.yaml" &
+          trap 'kill $!' EXIT
+          for _ in $(seq 50); do [ -S "$dir/s.sock" ] && break; sleep 0.1; done
+          RLEASE_INTEGRATION_SOCKET="$dir/s.sock" python -m unittest discover -s clients/python/integration -v
+      - name: Python package builds
+        run: |
+          python -m pip install --quiet build twine
+          python -m build clients/python
+          python -m twine check --strict clients/python/dist/*
