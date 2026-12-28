@@ -1,7 +1,8 @@
 # Using shared GPUs and other local resources
 
-Before using a GPU or a shared model endpoint, lease it with `rlease`. See what
-exists with `rlease status --json`.
+Before using a GPU or a shared model endpoint, lease it with `rlease`
+(`rlease --help` explains everything needed). See what
+exists with `rlease resources`.
 
 ## Preferred: one command, one process
 
@@ -20,7 +21,7 @@ Add `--priority low` for background work (summaries, indexing, batch runs) and
 
 ## Using the local model server
 
-`rlease status --json` shows each resource's `endpoint`; lease the one matching
+`rlease resources` shows each resource's endpoint; lease the one matching
 the server you call. If it is `llm`, lease it with the model name around your calls:
 
 ```bash

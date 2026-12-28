@@ -309,7 +309,12 @@ func (m *Manager) lookup(name string) (*resource, error) {
 	if r, ok := m.resources[name]; ok {
 		return r, nil
 	}
-	return nil, fmt.Errorf("%w %q", ErrUnknownResource, name)
+	names := make([]string, 0, len(m.resources))
+	for n := range m.resources {
+		names = append(names, n)
+	}
+	sort.Strings(names)
+	return nil, fmt.Errorf("%w %q (available: %s)", ErrUnknownResource, name, strings.Join(names, ", "))
 }
 
 // Env returns the environment hints of a resource.
