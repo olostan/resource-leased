@@ -1,6 +1,7 @@
 # Using shared GPUs and other local resources
 
-Before using a GPU or a shared model endpoint, lease it with `rlease`. See what
+Before using a GPU or a shared model endpoint, lease it with `rlease`
+(`rlease --help` explains everything needed). See what
 exists with `rlease status --json`.
 
 ## Preferred: one command, one process

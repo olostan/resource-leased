@@ -19,6 +19,7 @@ package main
 import (
 	"bytes"
 	"encoding/json"
+	"flag"
 	"net/http"
 	"path/filepath"
 	"strings"
@@ -67,7 +68,7 @@ func TestCLI(t *testing.T) {
 		t.Fatalf("%d %q", code, token)
 	}
 	code, _, stderr := rlease(60, "acquire", "--wait", "0", "gpu0")
-	if code != exitBusy || !strings.Contains(stderr, token) {
+	if code != exitBusy || !strings.Contains(stderr, token) || !strings.Contains(stderr, "--wait 5m") {
 		t.Fatalf("%d %s", code, stderr)
 	}
 	code, out, _ := rlease(60, "acquire", "gpu0", "--wait", "10ms", "--json")
@@ -94,7 +95,40 @@ func TestCLI(t *testing.T) {
 	if st := m.Status(); st[0].Busy {
 		t.Fatal("still busy")
 	}
+	if _, _, stderr := rlease(60, "acquire", "gpu9"); !strings.Contains(stderr, "available: gpu0, gpu1") {
+		t.Fatal(stderr)
+	}
 	if code, _, _ := rlease(1, "acquire", "gpu0"); code != exitError {
 		t.Fatal("must not bind to init")
+	}
+}
+
+func TestHelpCoversEverything(t *testing.T) {
+	run := func(args ...string) (int, string, string) {
+		var out, errb bytes.Buffer
+		code := app{stdout: &out, stderr: &errb, ppid: 50}.run(args)
+		return code, out.String(), errb.String()
+	}
+	for cmd, text := range commandHelp {
+		if !strings.Contains(usage, "\n  "+cmd) {
+			t.Errorf("%s is missing from the overview", cmd)
+		}
+		var o options
+		flags(cmd, &o).VisitAll(func(f *flag.Flag) {
+			common := f.Name == "config" || f.Name == "socket"
+			if !common && !strings.Contains(text, "--"+f.Name) {
+				t.Errorf("%s: --%s is undocumented", cmd, f.Name)
+			}
+		})
+		// Help needs no daemon or config, and goes to stdout.
+		for _, args := range [][]string{{cmd, "--help"}, {cmd, "-h"}, {"help", cmd}} {
+			if code, out, errText := run(args...); code != 0 || out != text || errText != "" {
+				t.Errorf("%v: %d %q %q", args, code, out, errText)
+			}
+		}
+	}
+	code, _, errText := run("acquire", "gpu0", "--tll", "5m")
+	if code != exitError || !strings.Contains(errText, "rlease acquire --help") {
+		t.Errorf("%d %q", code, errText)
 	}
 }

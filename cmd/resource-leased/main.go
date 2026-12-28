@@ -51,27 +51,6 @@ const (
 	exitBusy  = 75 // EX_TEMPFAIL
 )
 
-const usage = `usage: rlease <command> [flags]
-
-  acquire <resource> [--use what] [--ttl 30m] [--wait 5m] [--priority low|normal|high]
-          [--owner name] [--pid N] [--json]
-  release <resource> [--token ID | --pid N] [--json]
-  renew   <resource> [--ttl 20m] [--token ID | --pid N] [--json]
-  status  [--json]       holders and the queue
-  events                 follow queue and lease events as JSON lines
-  stats   [--since 24h] [--json]
-  reload     make the daemon re-read its config, keeping leases
-  version    show client and daemon versions
-  daemon     run the server in the foreground
-  install    install the binary, config and systemd --user service
-  uninstall  remove them (keeps the config)
-
-Common flags: --config FILE, --socket PATH (or $RLEASE_CONFIG, $RLEASE_SOCKET).
---pid defaults to the parent process (your shell or script, skipping its
-subshells): the lease is reclaimed when that process exits.
-Exit codes: 0 success, 75 busy or wait timed out, 1 error.
-`
-
 type app struct {
 	stdout, stderr io.Writer
 	ppid           int
@@ -89,15 +68,17 @@ type options struct {
 	json                                                  bool
 }
 
-// parse accepts flags before and after the resource name.
-func (a app) parse(cmd string, args []string) (options, error) {
-	var o options
+func needsResource(cmd string) bool {
+	return cmd == "acquire" || cmd == "release" || cmd == "renew"
+}
+
+// flags defines the flags of a command.
+func flags(cmd string, o *options) *flag.FlagSet {
 	fs := flag.NewFlagSet(cmd, flag.ContinueOnError)
-	fs.SetOutput(a.stderr)
+	fs.SetOutput(io.Discard) // errors and help are printed by run
 	fs.StringVar(&o.config, "config", config.Path(), "config file")
 	fs.StringVar(&o.socket, "socket", os.Getenv("RLEASE_SOCKET"), "daemon socket")
-	needsResource := cmd == "acquire" || cmd == "release" || cmd == "renew"
-	if needsResource {
+	if needsResource(cmd) {
 		fs.IntVar(&o.pid, "pid", 0, "owner process (default: parent process)")
 	}
 	switch cmd {
@@ -115,9 +96,16 @@ func (a app) parse(cmd string, args []string) (options, error) {
 	case "release":
 		fs.StringVar(&o.token, "token", "", "lease id")
 	}
-	if needsResource || cmd == "status" || cmd == "stats" {
+	if needsResource(cmd) || cmd == "status" || cmd == "stats" {
 		fs.BoolVar(&o.json, "json", false, "JSON output")
 	}
+	return fs
+}
+
+// parse accepts flags before and after the resource name.
+func (a app) parse(cmd string, args []string) (options, error) {
+	var o options
+	fs := flags(cmd, &o)
 	var positional []string
 	for {
 		if err := fs.Parse(args); err != nil {
@@ -130,13 +118,13 @@ func (a app) parse(cmd string, args []string) (options, error) {
 		args = fs.Args()[1:]
 	}
 	want := 0
-	if needsResource {
+	if needsResource(cmd) {
 		want = 1
 	}
 	if len(positional) != want {
 		return o, fmt.Errorf("%s: expected %d argument(s), got %q", cmd, want, positional)
 	}
-	if needsResource {
+	if needsResource(cmd) {
 		o.resource = positional[0]
 		set := map[string]bool{}
 		fs.Visit(func(f *flag.Flag) { set[f.Name] = true })
@@ -163,7 +151,13 @@ func (a app) run(args []string) int {
 	cmd := args[0]
 	switch cmd {
 	case "help", "-h", "--help":
-		fmt.Fprint(a.stdout, usage)
+		text := usage
+		if len(args) > 1 {
+			if t, ok := commandHelp[args[1]]; ok {
+				text = t
+			}
+		}
+		fmt.Fprint(a.stdout, text)
 		return exitOK
 	case "acquire", "release", "renew", "status", "events", "stats", "reload", "version", "daemon", "install", "uninstall":
 	default:
@@ -172,7 +166,11 @@ func (a app) run(args []string) int {
 	}
 	o, err := a.parse(cmd, args[1:])
 	if errors.Is(err, flag.ErrHelp) {
+		fmt.Fprint(a.stdout, commandHelp[cmd])
 		return exitOK
+	}
+	if err != nil {
+		err = fmt.Errorf("%w (see: rlease %s --help)", err, cmd)
 	}
 	code := exitError
 	if err == nil {
@@ -274,8 +272,12 @@ func (a app) report(cmd string, o options, r server.Response) (int, error) {
 		if l.Use != "" {
 			held += " use=" + l.Use
 		}
-		return code, fmt.Errorf("%s is busy: held=%s owner=%q pid=%d lease=%s holders=%d started=%s expires=%s, %s",
-			o.resource, held, l.Owner, l.PID, l.ID, r.Holders, l.StartedAt.Format(time.RFC3339), l.ExpiresAt.Format(time.RFC3339), eta(l.RemainingSeconds))
+		hint := "do not use it; to queue for it, add --wait 5m"
+		if o.wait > 0 {
+			hint = "do not use it; gave up after " + o.wait.String() + ", try later or wait longer"
+		}
+		return code, fmt.Errorf("%s is busy: held=%s owner=%q pid=%d lease=%s holders=%d started=%s expires=%s, %s\n%s",
+			o.resource, held, l.Owner, l.PID, l.ID, r.Holders, l.StartedAt.Format(time.RFC3339), l.ExpiresAt.Format(time.RFC3339), eta(l.RemainingSeconds), hint)
 	case r.Error != "":
 		return code, errors.New(r.Message)
 	case cmd == "acquire":
