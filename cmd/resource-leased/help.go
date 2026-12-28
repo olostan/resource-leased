@@ -22,8 +22,8 @@ package main
 const usage = `rlease: take turns on shared GPUs and model servers. Lease before you use one.
 
 HOW TO USE IT
-1. See what exists:   rlease status --json
-   (resource names, their endpoint, who holds what and for how long)
+1. See what exists:   rlease resources
+   (names and endpoints; "rlease status" shows who holds what, and for how long)
 2. Lease, work and release in ONE shell command:
 
      t=$(rlease acquire llm --use qwen4 --pid $$ --ttl 5m --wait 8m \
@@ -49,7 +49,8 @@ COMMANDS                 (rlease <command> --help for flags and examples)
   acquire <resource>     take a lease, optionally waiting in the queue
   release <resource>     give it back
   renew <resource>       say you need longer
-  status                 resources, holders and the queue
+  resources              what can be leased
+  status                 holders and the queue
   events                 follow queue and lease events
   stats                  past usage
   reload                 apply config changes, keeping leases
@@ -113,6 +114,18 @@ Update the estimate others see to "this long from now".
 
 Example:
   rlease renew gpu0 --ttl 15m --token "$t"
+`,
+	"resources": `usage: rlease resources [--json]
+
+List what can be leased. Use a NAME or alias with acquire.
+
+  ENDPOINT  the service behind the resource, if any: lease the resource that
+            matches the server you are about to call
+  USES      "exclusive": one holder. "shared": leases with the same --use run at
+            once. "gpu0+gpu1": takes those resources too
+
+  --json    resources[] with name, aliases, description, endpoint, labels, env,
+            requires and shared
 `,
 	"status": `usage: rlease status [--json]
 

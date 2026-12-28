@@ -96,7 +96,7 @@ func flags(cmd string, o *options) *flag.FlagSet {
 	case "release":
 		fs.StringVar(&o.token, "token", "", "lease id")
 	}
-	if needsResource(cmd) || cmd == "status" || cmd == "stats" {
+	if needsResource(cmd) || cmd == "resources" || cmd == "status" || cmd == "stats" {
 		fs.BoolVar(&o.json, "json", false, "JSON output")
 	}
 	return fs
@@ -159,7 +159,7 @@ func (a app) run(args []string) int {
 		}
 		fmt.Fprint(a.stdout, text)
 		return exitOK
-	case "acquire", "release", "renew", "status", "events", "stats", "reload", "version", "daemon", "install", "uninstall":
+	case "acquire", "release", "renew", "resources", "status", "events", "stats", "reload", "version", "daemon", "install", "uninstall":
 	default:
 		fmt.Fprintf(a.stderr, "unknown command %q\n%s", cmd, usage)
 		return exitError
@@ -203,6 +203,8 @@ func (a app) command(cmd string, o options) (int, error) {
 		return a.daemon(cfg, o)
 	case "install", "uninstall":
 		return a.install(cmd, o.config, c)
+	case "resources":
+		return a.resources(c, o)
 	case "status":
 		return a.status(c, o)
 	case "stats":
@@ -346,6 +348,57 @@ func (a app) status(c *client.Client, o options) (int, error) {
 			pid = strconv.Itoa(q.PID)
 		}
 		fmt.Fprintf(w, "%d\t%s\t%s\t%q\t%s\t%s\n", q.Position, wants, q.Priority, q.Owner, pid, human(time.Duration(q.WaitingSeconds)*time.Second))
+	}
+	return exitOK, w.Flush()
+}
+
+// resourceInfo is the unchanging part of a resource's status.
+type resourceInfo struct {
+	Name        string            `json:"name"`
+	Aliases     []string          `json:"aliases,omitempty"`
+	Description string            `json:"description,omitempty"`
+	Endpoint    string            `json:"endpoint,omitempty"`
+	Labels      map[string]string `json:"labels,omitempty"`
+	Env         map[string]string `json:"env,omitempty"`
+	Requires    []string          `json:"requires,omitempty"`
+	Shared      bool              `json:"shared,omitempty"`
+}
+
+// resources lists what the running daemon offers.
+func (a app) resources(c *client.Client, o options) (int, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	st, err := c.Status(ctx)
+	if err != nil {
+		return exitError, err
+	}
+	list := make([]resourceInfo, 0, len(st.Resources))
+	for _, r := range st.Resources {
+		list = append(list, resourceInfo{Name: r.Name, Aliases: r.Aliases, Description: r.Description,
+			Endpoint: r.Endpoint, Labels: r.Labels, Env: r.Env, Requires: r.Requires, Shared: r.Shared})
+	}
+	if o.json {
+		return exitOK, json.NewEncoder(a.stdout).Encode(map[string]any{"resources": list})
+	}
+	orDash := func(s string) string {
+		if s == "" {
+			return "-"
+		}
+		return s
+	}
+	w := tabwriter.NewWriter(a.stdout, 0, 4, 2, ' ', 0)
+	fmt.Fprintln(w, "NAME\tALIASES\tENDPOINT\tUSES\tDESCRIPTION")
+	for _, r := range list {
+		uses := strings.Join(r.Requires, "+")
+		switch {
+		case r.Shared && uses != "":
+			uses += ", shared"
+		case r.Shared:
+			uses = "shared"
+		case uses == "":
+			uses = "exclusive"
+		}
+		fmt.Fprintf(w, "%s\t%s\t%s\t%s\t%s\n", r.Name, orDash(strings.Join(r.Aliases, ", ")), orDash(r.Endpoint), uses, r.Description)
 	}
 	return exitOK, w.Flush()
 }

@@ -154,7 +154,7 @@ Fish shell (~/.config/fish/config.fish):
 
 Fish completions (~/.config/fish/completions/rlease.fish):
   complete -c rlease -f
-  complete -c rlease -n __fish_use_subcommand -a 'acquire release renew status events stats reload version daemon install uninstall'
+  complete -c rlease -n __fish_use_subcommand -a 'acquire release renew resources status events stats reload version daemon install uninstall'
   complete -c rlease -n '__fish_seen_subcommand_from acquire release renew' -a 'gpu0 gpu1'
 `)
 	return nil

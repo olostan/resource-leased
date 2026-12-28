@@ -39,6 +39,7 @@ rlease release gpu0 --token "$token"
 | `acquire <res> [--use] [--ttl] [--wait] [--owner] [--pid] [--json]` | prints the token; no `--wait` means fail at once |
 | `release <res> [--token \| --pid] [--json]` | idempotent; never releases someone else's lease by pid |
 | `renew <res> [--ttl] [--token \| --pid] [--json]` | new ETA is now + ttl |
+| `resources [--json]` | what can be leased: names, aliases, endpoints |
 | `status [--json]` | holders, ETAs, and who is queued |
 | `events` | follow queue and lease events as JSON lines |
 | `stats [--since 24h] [--json]` | usage per resource, use and owner |

@@ -22,6 +22,7 @@ import (
 	"flag"
 	"net/http"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 
@@ -130,5 +131,48 @@ func TestHelpCoversEverything(t *testing.T) {
 	code, _, errText := run("acquire", "gpu0", "--tll", "5m")
 	if code != exitError || !strings.Contains(errText, "rlease acquire --help") {
 		t.Errorf("%d %q", code, errText)
+	}
+}
+
+func TestResources(t *testing.T) {
+	dir := t.TempDir()
+	socket := filepath.Join(dir, "s.sock")
+	l, unlock, err := server.ListenUnix(socket)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer unlock()
+	cfg, err := config.Parse([]byte(`resources:
+  gpu0: {aliases: [big], description: card}
+  llm: {requires: [big], shared_by: use, endpoint: "http://127.0.0.1:8080"}
+`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	s := &http.Server{Handler: server.Handler(lease.NewManager(cfg, alive{}))}
+	go s.Serve(l)
+	defer s.Close()
+	run := func(args ...string) string {
+		var out, errb bytes.Buffer
+		args = append(args, "--socket", socket, "--config", filepath.Join(dir, "none.yaml"))
+		if code := (app{stdout: &out, stderr: &errb}).run(args); code != 0 {
+			t.Fatal(code, errb.String())
+		}
+		return out.String()
+	}
+	lines := strings.Split(strings.TrimSpace(run("resources")), "\n")
+	want := [][]string{
+		{"NAME", "ALIASES", "ENDPOINT", "USES", "DESCRIPTION"},
+		{"gpu0", "big", "-", "exclusive", "card"},
+		{"llm", "-", "http://127.0.0.1:8080", "gpu0,", "shared"},
+	}
+	for i, fields := range want {
+		if got := strings.Fields(lines[i]); !slices.Equal(got, fields) {
+			t.Errorf("line %d: %q", i, got)
+		}
+	}
+	var got struct{ Resources []resourceInfo }
+	if err := json.Unmarshal([]byte(run("resources", "--json")), &got); err != nil || len(got.Resources) != 2 || !got.Resources[1].Shared {
+		t.Fatalf("%+v %v", got, err)
 	}
 }
