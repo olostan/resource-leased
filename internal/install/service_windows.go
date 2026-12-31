@@ -142,8 +142,11 @@ func (i *Installer) stopUserDaemon() error {
 	if err := windows.TerminateProcess(h, 0); err != nil {
 		return fmt.Errorf("stop the running daemon: %w", err)
 	}
-	_, err = windows.WaitForSingleObject(h, 5000)
-	return err
+	if _, err := windows.WaitForSingleObject(h, 5000); err != nil {
+		return err
+	}
+	// A killed daemon cannot tidy up after itself.
+	return i.remove(platform.UserSocket(), platform.UserSocket()+".pid")
 }
 
 // windowsSystem installs a service running as LocalSystem, which may see every

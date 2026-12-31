@@ -91,6 +91,20 @@ def _default_socket() -> str:
             f"/run/user/{os.getuid()}/resource-leased.sock",
         ]
     candidates.append(_system_socket())
+    return _discover(candidates)
+
+
+def _discover(candidates: list[str]) -> str:
+    """Prefer a socket that answers over one left by a daemon that died."""
+    for path in candidates:
+        connection = _UnixConnection(path, 1)
+        try:
+            connection.connect()
+            return path
+        except OSError:
+            pass
+        finally:
+            connection.close()
     return next((p for p in candidates if os.path.lexists(p)), candidates[0])
 
 

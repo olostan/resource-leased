@@ -19,6 +19,7 @@
 package platform
 
 import (
+	"net"
 	"os"
 	"path/filepath"
 	"testing"
@@ -48,5 +49,31 @@ func TestUserPaths(t *testing.T) {
 	}
 	if Discover() != UserSocket() {
 		t.Error("the user's daemon comes first:", Discover())
+	}
+}
+
+func TestDiscoverSkipsDeadSockets(t *testing.T) {
+	dir, err := os.MkdirTemp("", "rl")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { os.RemoveAll(dir) })
+	stale, live := filepath.Join(dir, "stale"), filepath.Join(dir, "live")
+	old, err := net.ListenUnix("unix", &net.UnixAddr{Name: stale, Net: "unix"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	old.SetUnlinkOnClose(false) // as after a crash
+	old.Close()
+	if got := discover([]string{stale, live}); got != stale {
+		t.Error("with nothing listening, name the existing socket:", got)
+	}
+	l, err := net.Listen("unix", live)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer l.Close()
+	if got := discover([]string{stale, live}); got != live {
+		t.Error("must prefer the daemon that answers:", got)
 	}
 }
