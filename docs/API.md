@@ -2,8 +2,10 @@
 
 The same JSON API is served on:
 
-- the Unix socket `$XDG_RUNTIME_DIR/resource-leased.sock` (fallback
-  `/tmp/resource-leased-$UID.sock`), mode 0600;
+- a Unix socket, mode 0600 unless configured otherwise. A user's daemon has
+  `$XDG_RUNTIME_DIR/resource-leased.sock` (fallback
+  `/tmp/resource-leased-$UID.sock`); other locations are in
+  [CONFIGURATION.md](CONFIGURATION.md);
 - `http://127.0.0.1:17420` (`http:` in the config). Any local user can reach
   it; set `http: ""` to disable. Requests with an `Origin` header or a
   non-local `Host` get 403, so web pages cannot drive it.

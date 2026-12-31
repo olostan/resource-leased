@@ -21,6 +21,7 @@ import (
 	"encoding/json"
 	"flag"
 	"net/http"
+	"os"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -44,7 +45,7 @@ func TestETA(t *testing.T) {
 }
 
 func TestCLI(t *testing.T) {
-	dir := t.TempDir()
+	dir := shortDir(t)
 	socket := filepath.Join(dir, "s.sock")
 	l, unlock, err := server.ListenUnix(socket)
 	if err != nil {
@@ -135,7 +136,7 @@ func TestHelpCoversEverything(t *testing.T) {
 }
 
 func TestResources(t *testing.T) {
-	dir := t.TempDir()
+	dir := shortDir(t)
 	socket := filepath.Join(dir, "s.sock")
 	l, unlock, err := server.ListenUnix(socket)
 	if err != nil {
@@ -174,5 +175,39 @@ func TestResources(t *testing.T) {
 	var got struct{ Resources []resourceInfo }
 	if err := json.Unmarshal([]byte(run("resources", "--json")), &got); err != nil || len(got.Resources) != 2 || !got.Resources[1].Shared {
 		t.Fatalf("%+v %v", got, err)
+	}
+}
+
+// shortDir is a temporary directory short enough for socket paths on macOS.
+func shortDir(t *testing.T) string {
+	t.Helper()
+	dir, err := os.MkdirTemp("", "rl")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { os.RemoveAll(dir) })
+	return dir
+}
+
+func TestConfig(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "c.yaml")
+	t.Setenv("RLEASE_URL", "")
+	run := func(yaml string) (int, effective, string) {
+		if err := os.WriteFile(path, []byte(yaml), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		var out, errb bytes.Buffer
+		code := app{stdout: &out, stderr: &errb}.run([]string{"config", "--json", "--config", path, "--socket", "x.sock"})
+		var e effective
+		json.Unmarshal(out.Bytes(), &e)
+		return code, e, errb.String()
+	}
+	code, e, _ := run("socket_mode: '0660'\nresources: {b: {}, a: {}}")
+	if code != 0 || !e.Exists || e.Socket != "x.sock" || e.SocketMode != "0660" || !slices.Equal(e.Resources, []string{"a", "b"}) {
+		t.Fatalf("%d %+v", code, e)
+	}
+	if code, _, msg := run("resources: {}"); code != exitError || !strings.Contains(msg, "no resources") {
+		t.Fatalf("%d %s", code, msg)
 	}
 }

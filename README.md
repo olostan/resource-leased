@@ -34,19 +34,19 @@ See [clients/python](clients/python/README.md) and the
 
 ## Quickstart
 
-Linux only; needs Go 1.22+ and a systemd user session for `install`.
+Runs on Linux, macOS and Windows; building needs Go 1.22+.
 
 ```sh
 git clone https://github.com/olostan/resource-leased && cd resource-leased
-make test
-make install        # builds, then runs `resource-leased install`
+go build -o bin/resource-leased ./cmd/resource-leased   # Windows: add .exe
+bin/resource-leased install
 rlease status
 ```
 
-`install` copies the binary to `~/.local/bin/`, symlinks `rlease`, creates the
-config if missing, writes `~/.config/systemd/user/resource-leased.service`,
-enables and starts it, and prints Fish hints. `rlease uninstall` reverses it and
-keeps the config.
+`install` copies the program, creates a config if missing and starts a
+background service for you. It can also serve a whole machine
+(`install --system`). Paths, services and upgrades for each system are in
+**[docs/INSTALL.md](docs/INSTALL.md)**.
 
 ```sh
 token=$(rlease acquire gpu0 --ttl 30m --wait 10m --owner train) || exit $?
@@ -65,7 +65,9 @@ rlease release gpu0 --token "$token"
 | `stats [--since 24h] [--json]` | usage per resource, use and owner |
 | `reload` | re-read the config, keeping leases and the queue |
 | `version` | client and daemon versions |
+| `config` | the settings in effect |
 | `daemon` | foreground server |
+| `install` / `uninstall` | the background service, per user or `--system` |
 
 Exit codes: `0` success, `75` busy or wait timed out, `1` error.
 
@@ -80,17 +82,10 @@ exits, the lease is reclaimed. Pass `--pid` when:
 
 ## Configuration
 
-`~/.config/resource-leased/config.yaml` (JSON also works); see
-[configs/config.example.yaml](configs/config.example.yaml). Unknown resource
-names are rejected. `env` is only a hint returned to callers; check the GPU
-numbering against `nvidia-smi -L` (set `CUDA_DEVICE_ORDER=PCI_BUS_ID` to make
-CUDA use the same order).
-
-After editing, run `rlease reload` (or `systemctl --user reload
-resource-leased`, and check the journal). Leases and the queue are kept. A file
-with an error changes nothing, and so does removing a resource, or changing its
-`requires`, while it is held or waited for. New `http` or `socket` values need a
-restart.
+One YAML file describes your resources and the daemon; `rlease config` shows
+what is in effect, and `rlease reload` applies changes while keeping leases and
+the queue. Every setting is listed in
+**[docs/CONFIGURATION.md](docs/CONFIGURATION.md)**.
 
 ### Letting tools find a resource
 
@@ -179,21 +174,11 @@ Everything stays on your machine; nothing is sent anywhere.
   lease ends.
 - `http://127.0.0.1:17420/metrics`: Prometheus format. Counters restart with the
   daemon.
-- History: `~/.local/state/resource-leased/history.jsonl` (mode 0600, no lease
-  tokens, rotated at 10 MB, one old file kept). Set `history_file: ""` to
+- History: a local file (no lease tokens; see
+  [docs/CONFIGURATION.md](docs/CONFIGURATION.md) for its place and size). Set `history_file: ""` to
   disable it.
 
 Give each tool a stable `--owner` so the numbers group well.
-
-## Service
-
-```sh
-systemctl --user status resource-leased
-rlease reload                                # apply config changes
-systemctl --user restart resource-leased     # drops all leases, see below
-journalctl --user -u resource-leased -f      # acquire/release/reclaim log
-loginctl enable-linger "$USER"               # keep running while logged out
-```
 
 ## Limitations
 
@@ -205,14 +190,15 @@ loginctl enable-linger "$USER"               # keep running while logged out
   queued request that is itself waiting for the first. Ask once per unit of work.
 - Holding two resources and waiting can deadlock. Acquire in a fixed order, or
   use `--wait` with a finite duration (there is no infinite wait).
-- PIDs are read from the daemon's `/proc`. A process in a container or another
+- PIDs are those the daemon sees. A process in a container or another
   PID namespace must use a stream-bound lease (`hold_connection`).
 
 ## Troubleshooting
 
 | Symptom | Fix |
 |---|---|
-| `cannot reach daemon` | `systemctl --user status resource-leased`; check `--socket` / `$RLEASE_SOCKET` |
+| `cannot reach daemon` | check the service ([docs/INSTALL.md](docs/INSTALL.md)) and what `rlease config` says the socket is |
+| `permission denied` on a system daemon | you are not in its group, or have not logged in again since joining |
 | Lease vanishes after a few seconds | the owner pid exited (often a one-off shell); pass `--pid` of a long-lived process |
 | `another daemon is already serving` | a daemon is already running; use it or stop it |
 | `http 127.0.0.1:17420: address already in use` | change `http:` in the config, or set it to `""` |

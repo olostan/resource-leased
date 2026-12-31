@@ -63,12 +63,19 @@ func (r *Reloader) Reload() (ReloadResponse, error) {
 		return ReloadResponse{}, err
 	}
 	r.Collector.SetPath(c.History)
+	r.Collector.SetMaxMB(c.HistoryMaxMB)
 	resp := ReloadResponse{Reloaded: true}
 	if c.HTTP != r.Started.HTTP {
 		resp.RestartNeeded = append(resp.RestartNeeded, "http")
 	}
 	if c.Socket != r.Started.Socket {
 		resp.RestartNeeded = append(resp.RestartNeeded, "socket")
+	}
+	if c.SocketMode != r.Started.SocketMode || c.SocketGroup != r.Started.SocketGroup {
+		resp.RestartNeeded = append(resp.RestartNeeded, "socket permissions")
+	}
+	if c.LogFile != r.Started.LogFile {
+		resp.RestartNeeded = append(resp.RestartNeeded, "log_file")
 	}
 	log.Printf("reloaded %s", r.Path)
 	return resp, nil

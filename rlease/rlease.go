@@ -47,8 +47,9 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
-	"syscall"
 	"time"
+
+	"github.com/olostan/resource-leased/internal/platform"
 )
 
 var (
@@ -73,10 +74,11 @@ const (
 
 // Client talks to the daemon. The zero value uses the default Unix socket.
 type Client struct {
-	// Socket is the Unix socket path. Default: $RLEASE_SOCKET, else
-	// $XDG_RUNTIME_DIR/resource-leased.sock, else the daemon's fallbacks.
+	// Socket is the Unix socket path. Default: $RLEASE_SOCKET, else the user's
+	// daemon, else the system-wide one.
 	Socket string
 	// URL, if set, is used instead of Socket, e.g. "http://127.0.0.1:17420".
+	// Default: $RLEASE_URL, if Socket is not set.
 	URL string
 	// Disabled grants every request without contacting a daemon, for hosts
 	// where nothing is shared. It is never chosen automatically.
@@ -163,34 +165,22 @@ func (c *Client) socket() string {
 			return p
 		}
 	}
-	if dir := os.Getenv("XDG_RUNTIME_DIR"); dir != "" {
-		return filepath.Join(dir, "resource-leased.sock")
-	}
-	p := fmt.Sprintf("/run/user/%d/resource-leased.sock", os.Getuid())
-	if _, err := os.Lstat(p); err == nil {
-		return p
-	}
-	return fmt.Sprintf("/tmp/resource-leased-%d.sock", os.Getuid())
+	return platform.Discover()
 }
 
 func (c *Client) transport() (*http.Client, string) {
-	if c.URL != "" {
-		return &http.Client{Transport: &http.Transport{DisableKeepAlives: true}}, strings.TrimRight(c.URL, "/")
+	url := c.URL
+	if url == "" && c.Socket == "" {
+		url = os.Getenv("RLEASE_URL")
+	}
+	if url != "" {
+		return &http.Client{Transport: &http.Transport{DisableKeepAlives: true}}, strings.TrimRight(url, "/")
 	}
 	path := c.socket()
 	return &http.Client{Transport: &http.Transport{
 		DisableKeepAlives: true,
 		DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
-			// Do not talk to another user's socket in the shared /tmp.
-			fi, err := os.Lstat(path)
-			if err != nil {
-				return nil, err
-			}
-			if st, ok := fi.Sys().(*syscall.Stat_t); ok && int(st.Uid) != os.Getuid() {
-				return nil, fmt.Errorf("%s is owned by uid %d", path, st.Uid)
-			}
-			var d net.Dialer
-			return d.DialContext(ctx, "unix", path)
+			return platform.Dial(ctx, path)
 		},
 	}}, "http://localhost"
 }

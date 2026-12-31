@@ -6,19 +6,21 @@ on:
 permissions:
   contents: read
 jobs:
-  test:
+  linux:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v5
       - uses: actions/setup-go@v6
         with:
-          go-version-file: go.mod
+          go-version-file: go.mod # the oldest Go the module supports
       - uses: actions/setup-python@v7
         with:
           python-version: "3.10" # the oldest the Python client supports
       - name: gofmt
         run: test -z "$(gofmt -l .)"
       - run: make test
+      - name: vet the other platforms
+        run: GOOS=darwin go vet ./... && GOOS=windows go vet ./...
       - run: make build
       - name: Python client against a real daemon
         run: |
@@ -33,3 +35,43 @@ jobs:
           python -m pip install --quiet build twine
           python -m build clients/python
           python -m twine check --strict clients/python/dist/*
+      - name: Install as a user and system service
+        run: bash ci/smoke-unix.sh
+
+  macos:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-go@v6
+        with:
+          go-version: stable
+      - run: make test
+      - run: make build
+      - name: Install as a user and system service
+        run: bash ci/smoke-unix.sh
+
+  windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-go@v6
+        with:
+          go-version: stable
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+      - run: go vet ./...
+      - run: go test -count=1 ./...
+      - run: python -m unittest discover -s clients/python/tests
+      - run: go build -o bin/resource-leased.exe ./cmd/resource-leased
+      - name: Install as a user and system service
+        shell: pwsh
+        run: ./ci/smoke-windows.ps1
+
+  # The required status check: passes only if every platform does.
+  test:
+    needs: [linux, macos, windows]
+    if: always()
+    runs-on: ubuntu-latest
+    steps:
+      - run: test "${{ contains(needs.*.result, 'failure') || contains(needs.*.result, 'cancelled') || contains(needs.*.result, 'skipped') }}" = false

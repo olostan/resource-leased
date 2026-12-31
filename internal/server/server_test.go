@@ -25,6 +25,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -177,13 +178,13 @@ func TestBrowserRequestsRejected(t *testing.T) {
 }
 
 func TestUnixSocket(t *testing.T) {
-	path := filepath.Join(t.TempDir(), "s.sock")
+	path := filepath.Join(shortDir(t), "s.sock")
 	l, unlock, err := server.ListenUnix(path)
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer unlock()
-	if fi, _ := os.Stat(path); fi.Mode().Perm() != 0o600 {
+	if fi, _ := os.Stat(path); runtime.GOOS != "windows" && fi.Mode().Perm() != 0o600 {
 		t.Errorf("mode %v", fi.Mode())
 	}
 	if _, _, err := server.ListenUnix(path); err == nil {
@@ -286,5 +287,32 @@ func TestProgressStreamQueueStatsAndMetrics(t *testing.T) {
 	body, _ := io.ReadAll(resp.Body)
 	if !strings.Contains(string(body), `event="abandoned"} 1`) {
 		t.Fatalf("%s", body)
+	}
+}
+
+// shortDir is a temporary directory short enough for socket paths on macOS.
+func shortDir(t *testing.T) string {
+	t.Helper()
+	dir, err := os.MkdirTemp("", "rl")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { os.RemoveAll(dir) })
+	return dir
+}
+
+func TestSharedSocketPermissions(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("directory permissions apply on Windows")
+	}
+	path := filepath.Join(shortDir(t), "s.sock")
+	l, unlock, err := server.ListenUnix(path, server.Permissions{Mode: 0o660})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer unlock()
+	defer l.Close()
+	if fi, _ := os.Stat(path); fi.Mode().Perm() != 0o660 {
+		t.Errorf("mode %v", fi.Mode())
 	}
 }

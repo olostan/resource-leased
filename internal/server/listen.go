@@ -18,49 +18,36 @@ package server
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"io/fs"
 	"log"
 	"net"
 	"net/http"
 	"os"
-	"syscall"
+	"strconv"
 	"time"
 
 	"github.com/olostan/resource-leased/internal/config"
 )
 
-// ListenUnix creates the API socket (mode 0600). A lock file guarantees that
-// only one daemon serves a path, so a leftover socket can be removed safely.
-// The returned function releases the lock.
-func ListenUnix(path string) (net.Listener, func(), error) {
-	lock, err := os.OpenFile(path+".lock", os.O_CREATE|os.O_RDWR|syscall.O_NOFOLLOW, 0o600)
+// ListenUnix creates the API socket. A lock ensures that only one daemon
+// serves a path, so a leftover socket can be removed safely. The optional
+// permissions widen access beyond the daemon's own user (not on Windows, where
+// directory permissions apply). The returned function releases the lock.
+func ListenUnix(path string, perms ...Permissions) (net.Listener, func(), error) {
+	p := Permissions{Mode: 0o600}
+	if len(perms) > 0 {
+		p = perms[0]
+	}
+	unlock, err := lockSocket(path + ".lock")
 	if err != nil {
 		return nil, nil, err
 	}
-	unlock := func() { lock.Close() }
-	if err := syscall.Flock(int(lock.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
-		unlock()
-		return nil, nil, fmt.Errorf("another daemon is already serving %s", path)
-	}
-	switch fi, err := os.Lstat(path); {
-	case errors.Is(err, fs.ErrNotExist):
-	case err != nil:
+	if err := removeStale(path); err != nil {
 		unlock()
 		return nil, nil, err
-	case fi.Mode()&fs.ModeSocket == 0:
-		unlock()
-		return nil, nil, fmt.Errorf("%s exists and is not a socket", path)
-	default:
-		if err := os.Remove(path); err != nil {
-			unlock()
-			return nil, nil, err
-		}
 	}
-	old := syscall.Umask(0o177) // no window in which others can connect
-	l, err := net.Listen("unix", path)
-	syscall.Umask(old)
+	l, err := listenPrivate(path, p)
 	if err != nil {
 		unlock()
 		return nil, nil, err
@@ -68,17 +55,30 @@ func ListenUnix(path string) (net.Listener, func(), error) {
 	return l, unlock, nil
 }
 
+// Permissions of the API socket.
+type Permissions struct {
+	Mode  fs.FileMode // e.g. 0o660
+	Group string      // group to own the socket; "" leaves the default
+}
+
 // Serve runs the daemon until ctx is cancelled.
 func Serve(ctx context.Context, c *config.Config, r *Reloader) error {
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 
-	ul, unlock, err := ListenUnix(c.Socket)
+	ul, unlock, err := ListenUnix(c.Socket, Permissions{Mode: c.SocketMode, Group: c.SocketGroup})
 	if err != nil {
 		return err
 	}
 	defer unlock()
 	defer ul.Close()
+	// Lets the Windows installer stop the daemon it replaces.
+	pidFile := c.Socket + ".pid"
+	if err := os.WriteFile(pidFile, []byte(strconv.Itoa(os.Getpid())), 0o644); err != nil {
+		log.Printf("pid file: %v", err)
+	} else {
+		defer os.Remove(pidFile)
+	}
 
 	m := r.Manager
 	api := Handler(m, r.Collector)

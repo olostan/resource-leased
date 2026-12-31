@@ -2,10 +2,11 @@
 
 Take turns on shared GPUs and model servers. This is the Python client of
 [resource-leased](https://github.com/olostan/resource-leased), a small local
-daemon for Linux; install and start that first. No dependencies.
+daemon for Linux, macOS and Windows; install and start that first. No
+dependencies.
 
 ```sh
-pip install rlease   # after the first release; until then: pip install ./clients/python
+pip install rlease
 ```
 
 ```python
@@ -62,13 +63,17 @@ restarting. Long jobs should check it between units of work.
 ## Connecting
 
 ```python
-client = rlease.Client()                            # default Unix socket
+client = rlease.Client()                            # the local daemon
 client = rlease.Client("/path/to.sock")
 client = rlease.Client(url="http://127.0.0.1:17420")
 client = rlease.Client(enabled=False)               # no daemon: always grants
 with client.lease("gpu0"):
     ...
 ```
+
+By default the client uses `$RLEASE_SOCKET` or `$RLEASE_URL` if set, else your
+own daemon, else the system-wide one. On Windows, where Python has no Unix
+sockets, it uses `http://127.0.0.1:17420`.
 
 `enabled=False` is for hosts where nothing is shared. It is never chosen
 automatically: a missing daemon raises `Unavailable`.

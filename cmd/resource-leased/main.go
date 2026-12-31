@@ -18,6 +18,7 @@
 package main
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -25,9 +26,12 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"net"
 	"os"
+	"os/exec"
 	"os/signal"
 	"path/filepath"
+	"runtime"
 	"sort"
 	"strconv"
 	"strings"
@@ -35,10 +39,13 @@ import (
 	"text/tabwriter"
 	"time"
 
+	"gopkg.in/yaml.v3"
+
 	"github.com/olostan/resource-leased/internal/client"
 	"github.com/olostan/resource-leased/internal/config"
 	"github.com/olostan/resource-leased/internal/install"
 	"github.com/olostan/resource-leased/internal/lease"
+	"github.com/olostan/resource-leased/internal/platform"
 	"github.com/olostan/resource-leased/internal/proc"
 	"github.com/olostan/resource-leased/internal/server"
 	"github.com/olostan/resource-leased/internal/telemetry"
@@ -66,6 +73,11 @@ type options struct {
 	ttl, wait, since                                      time.Duration
 	pid                                                   int
 	json                                                  bool
+
+	configSet, httpSet, detach bool
+	http, logFile              string
+	system, allUsers           bool
+	group, user                string
 }
 
 func needsResource(cmd string) bool {
@@ -82,6 +94,17 @@ func flags(cmd string, o *options) *flag.FlagSet {
 		fs.IntVar(&o.pid, "pid", 0, "owner process (default: parent process)")
 	}
 	switch cmd {
+	case "daemon":
+		fs.StringVar(&o.http, "http", "", `localhost HTTP address, "" to disable (overrides the config)`)
+		fs.StringVar(&o.logFile, "log-file", "", "log here instead of stderr (overrides the config)")
+		fs.BoolVar(&o.detach, "detach", false, "keep running in the background and return")
+	case "install", "uninstall":
+		fs.BoolVar(&o.system, "system", false, "for the whole machine (as root or Administrator)")
+		if cmd == "install" {
+			fs.StringVar(&o.group, "group", "", "with --system: group whose members may use the daemon")
+			fs.BoolVar(&o.allUsers, "all-users", false, "with --system: every local user may use the daemon")
+			fs.StringVar(&o.user, "user", "", "with --system, Linux and macOS: account to run the daemon as")
+		}
 	case "stats":
 		fs.DurationVar(&o.since, "since", 24*time.Hour, "how far back to summarize")
 	case "acquire":
@@ -96,7 +119,7 @@ func flags(cmd string, o *options) *flag.FlagSet {
 	case "release":
 		fs.StringVar(&o.token, "token", "", "lease id")
 	}
-	if needsResource(cmd) || cmd == "resources" || cmd == "status" || cmd == "stats" {
+	if needsResource(cmd) || cmd == "resources" || cmd == "status" || cmd == "stats" || cmd == "config" {
 		fs.BoolVar(&o.json, "json", false, "JSON output")
 	}
 	return fs
@@ -117,6 +140,10 @@ func (a app) parse(cmd string, args []string) (options, error) {
 		positional = append(positional, fs.Arg(0))
 		args = fs.Args()[1:]
 	}
+	fs.Visit(func(f *flag.Flag) {
+		o.configSet = o.configSet || f.Name == "config"
+		o.httpSet = o.httpSet || f.Name == "http"
+	})
 	want := 0
 	if needsResource(cmd) {
 		want = 1
@@ -159,7 +186,7 @@ func (a app) run(args []string) int {
 		}
 		fmt.Fprint(a.stdout, text)
 		return exitOK
-	case "acquire", "release", "renew", "resources", "status", "events", "stats", "reload", "version", "daemon", "install", "uninstall":
+	case "acquire", "release", "renew", "resources", "status", "events", "stats", "reload", "version", "config", "daemon", "install", "uninstall":
 	default:
 		fmt.Fprintf(a.stderr, "unknown command %q\n%s", cmd, usage)
 		return exitError
@@ -183,26 +210,33 @@ func (a app) run(args []string) int {
 }
 
 func (a app) command(cmd string, o options) (int, error) {
+	if cmd == "install" || cmd == "uninstall" {
+		return a.install(cmd, o)
+	}
 	cfg, err := config.Load(o.config)
 	if err != nil {
-		// uninstall must work even with a broken config.
-		if cmd != "uninstall" {
-			return exitError, err
-		}
-		cfg, _ = config.Parse([]byte(config.Default))
+		return exitError, err
 	}
-	if o.socket != "" {
+	switch {
+	case o.socket != "":
 		cfg.Socket = o.socket
-	} else {
-		cfg.Socket = fallbackSocket(cfg.Socket)
+	case cmd != "daemon" && cfg.Socket == platform.UserSocket():
+		cfg.Socket = platform.Discover()
 	}
 	c := client.New(cfg.Socket)
+	// $RLEASE_URL selects the HTTP API unless a socket was named.
+	url := os.Getenv("RLEASE_URL")
+	if url != "" && o.socket == "" && cmd != "daemon" {
+		c = client.NewHTTP(url)
+	} else {
+		url = ""
+	}
 
 	switch cmd {
 	case "daemon":
 		return a.daemon(cfg, o)
-	case "install", "uninstall":
-		return a.install(cmd, o.config, c)
+	case "config":
+		return a.config(cfg, url, o)
 	case "resources":
 		return a.resources(c, o)
 	case "status":
@@ -468,39 +502,142 @@ func (a app) version(c *client.Client) (int, error) {
 	return exitOK, nil
 }
 
+// effective is what "rlease config" reports.
+type effective struct {
+	File          string   `json:"file" yaml:"file"`
+	Exists        bool     `json:"exists" yaml:"exists"`
+	Socket        string   `json:"socket" yaml:"socket"`
+	URL           string   `json:"url,omitempty" yaml:"url,omitempty"`
+	SocketMode    string   `json:"socket_mode" yaml:"socket_mode"`
+	SocketGroup   string   `json:"socket_group" yaml:"socket_group"`
+	HTTP          string   `json:"http" yaml:"http"`
+	SweepInterval string   `json:"sweep_interval" yaml:"sweep_interval"`
+	DefaultTTL    string   `json:"default_ttl" yaml:"default_ttl"`
+	UnloadTimeout string   `json:"unload_timeout" yaml:"unload_timeout"`
+	HistoryFile   string   `json:"history_file" yaml:"history_file"`
+	HistoryMaxMB  int      `json:"history_max_mb" yaml:"history_max_mb"`
+	LogFile       string   `json:"log_file" yaml:"log_file"`
+	Resources     []string `json:"resources" yaml:"resources"`
+}
+
+// config shows the settings in effect for this user and checks the file. It
+// needs no daemon.
+func (a app) config(cfg *config.Config, url string, o options) (int, error) {
+	_, err := os.Stat(o.config)
+	e := effective{File: o.config, Exists: err == nil, Socket: cfg.Socket, URL: url,
+		SocketMode: fmt.Sprintf("%#o", cfg.SocketMode), SocketGroup: cfg.SocketGroup, HTTP: cfg.HTTP,
+		SweepInterval: cfg.SweepInterval.String(), DefaultTTL: cfg.DefaultTTL.String(),
+		UnloadTimeout: cfg.UnloadTimeout.String(), HistoryFile: cfg.History,
+		HistoryMaxMB: cfg.HistoryMaxMB, LogFile: cfg.LogFile}
+	for name := range cfg.Resources {
+		e.Resources = append(e.Resources, name)
+	}
+	sort.Strings(e.Resources)
+	if o.json {
+		return exitOK, json.NewEncoder(a.stdout).Encode(e)
+	}
+	return exitOK, yaml.NewEncoder(a.stdout).Encode(e)
+}
+
 func (a app) daemon(cfg *config.Config, o options) (int, error) {
-	log.SetFlags(0) // journald adds timestamps
-	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
-	defer stop()
-	// cfg.Socket may carry a --socket override; compare reloads with the file.
+	if o.httpSet {
+		if o.http != "" {
+			if host, _, err := net.SplitHostPort(o.http); err != nil || host != "127.0.0.1" {
+				return exitError, fmt.Errorf("--http must be 127.0.0.1:<port> or empty, got %q", o.http)
+			}
+		}
+		cfg.HTTP = o.http
+	}
+	logFile := cfg.LogFile
+	if o.logFile != "" {
+		logFile = o.logFile
+	}
+	if o.detach {
+		return a.detach()
+	}
+	log.SetFlags(0) // service managers add timestamps
+	if logFile != "" {
+		if err := os.MkdirAll(filepath.Dir(logFile), 0o755); err != nil {
+			return exitError, err
+		}
+		f, err := os.OpenFile(logFile, os.O_WRONLY|os.O_APPEND|os.O_CREATE, 0o600)
+		if err != nil {
+			return exitError, err
+		}
+		defer f.Close()
+		log.SetOutput(f)
+		log.SetFlags(log.LstdFlags)
+	}
+	// cfg may carry flag overrides; compare reloads with the file.
 	started, err := config.Load(o.config)
 	if err != nil {
 		return exitError, err
 	}
-	m := lease.NewManager(cfg, proc.New())
-	t := telemetry.New(cfg.History)
-	m.Observe = t.Record
-	r := &server.Reloader{Path: o.config, Started: *started, Manager: m, Collector: t}
+	serve := func(ctx context.Context) error {
+		m := lease.NewManager(cfg, proc.New())
+		t := telemetry.New(cfg.History)
+		t.SetMaxMB(cfg.HistoryMaxMB)
+		m.Observe = t.Record
+		r := &server.Reloader{Path: o.config, Started: *started, Manager: m, Collector: t}
 
-	hup := make(chan os.Signal, 1)
-	signal.Notify(hup, syscall.SIGHUP)
-	defer signal.Stop(hup)
-	go func() {
-		for range hup {
-			if _, err := r.Reload(); err != nil {
-				log.Printf("reload failed, keeping the old configuration: %v", err)
+		hup := make(chan os.Signal, 1)
+		signal.Notify(hup, syscall.SIGHUP)
+		defer signal.Stop(hup)
+		go func() {
+			for {
+				select {
+				case <-ctx.Done():
+					return
+				case <-hup:
+					if _, err := r.Reload(); err != nil {
+						log.Printf("reload failed, keeping the old configuration: %v", err)
+					}
+				}
 			}
-		}
-	}()
+		}()
 
-	log.Printf("resource-leased %s", version.String())
-	if err := server.Serve(ctx, cfg, r); err != nil {
+		log.Printf("resource-leased %s", version.String())
+		return server.Serve(ctx, cfg, r)
+	}
+	if managed, err := runService(serve); managed || err != nil {
+		if err != nil {
+			return exitError, err
+		}
+		return exitOK, nil
+	}
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	if err := serve(ctx); err != nil {
+		if logFile != "" {
+			log.Print(err) // nobody may be reading stderr
+		}
 		return exitError, err
 	}
 	return exitOK, nil
 }
 
-func (a app) install(cmd, cfgPath string, c *client.Client) (int, error) {
+// detach starts the same daemon command in the background.
+func (a app) detach() (int, error) {
+	exe, err := os.Executable()
+	if err != nil {
+		return exitError, err
+	}
+	var args []string
+	for _, arg := range os.Args[1:] {
+		if arg != "--detach" && arg != "-detach" && arg != "--detach=true" {
+			args = append(args, arg)
+		}
+	}
+	child := exec.Command(exe, args...)
+	child.SysProcAttr = detachAttr()
+	if err := child.Start(); err != nil {
+		return exitError, err
+	}
+	fmt.Fprintf(a.stdout, "started, pid %d\n", child.Process.Pid)
+	return exitOK, child.Process.Release()
+}
+
+func (a app) install(cmd string, o options) (int, error) {
 	home, err := os.UserHomeDir()
 	if err != nil {
 		return exitError, err
@@ -509,27 +646,36 @@ func (a app) install(cmd, cfgPath string, c *client.Client) (int, error) {
 	if err != nil {
 		return exitError, err
 	}
-	if cfgPath, err = filepath.Abs(cfgPath); err != nil {
+	if o.system && !elevated() {
+		return exitError, fmt.Errorf("%s --system needs root or Administrator", cmd)
+	}
+	if !o.system && os.Getenv("SUDO_USER") != "" && elevated() {
+		return exitError, fmt.Errorf("run %s without sudo to do it for yourself, or add --system", cmd)
+	}
+	if o.system && !o.configSet {
+		o.config = platform.SystemConfig()
+	}
+	if o.config, err = filepath.Abs(o.config); err != nil {
+		return exitError, err
+	}
+	// Where the daemon being replaced listens. A broken config must not block
+	// uninstall, so fall back to the default.
+	socket := platform.UserSocket()
+	if o.system {
+		socket = platform.SystemSocket()
+	}
+	if cfg, err := config.Load(o.config); err == nil {
+		if cfg.Socket != platform.UserSocket() {
+			socket = cfg.Socket
+		}
+	} else if cmd == "install" {
 		return exitError, err
 	}
 	i := &install.Installer{
-		Home: home, UnitDir: install.UnitDir(home), ConfigPath: cfgPath, Source: exe,
-		Out: a.stdout, Systemctl: install.Systemctl,
-		ActiveLeases: func() int {
-			ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-			defer cancel()
-			st, _ := c.Status(ctx)
-			ids := map[string]bool{}
-			for _, r := range st.Resources {
-				for _, l := range r.Leases {
-					ids[l.ID] = true
-				}
-				if r.Lease != nil { // daemons before shared leases
-					ids[r.Lease.ID] = true
-				}
-			}
-			return len(ids)
-		},
+		OS: runtime.GOOS, Home: home, ConfigPath: o.config, Source: exe, Out: a.stdout,
+		System: o.system, Group: o.group, AllUsers: o.allUsers, User: o.user,
+		UID: os.Getuid(), Run: install.Run,
+		ActiveLeases: func() int { return activeLeases(client.New(socket)) },
 	}
 	if cmd == "install" {
 		err = i.Install()
@@ -542,21 +688,25 @@ func (a app) install(cmd, cfgPath string, c *client.Client) (int, error) {
 	return exitOK, nil
 }
 
-// fallbackSocket finds the daemon from environments without XDG_RUNTIME_DIR
-// (cron, some agent sandboxes).
-func fallbackSocket(path string) string {
-	if os.Getenv("XDG_RUNTIME_DIR") != "" || path != config.DefaultSocket() {
-		return path
+// activeLeases counts the leases of a daemon, 0 if none is reachable.
+func activeLeases(c *client.Client) int {
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	st, _ := c.Status(ctx)
+	ids := map[string]bool{}
+	for _, r := range st.Resources {
+		for _, l := range r.Leases {
+			ids[l.ID] = true
+		}
+		if r.Lease != nil { // daemons before shared leases
+			ids[r.Lease.ID] = true
+		}
 	}
-	p := fmt.Sprintf("/run/user/%d/resource-leased.sock", os.Getuid())
-	if _, err := os.Lstat(p); err == nil {
-		return p
-	}
-	return path
+	return len(ids)
 }
 
 func defaultOwner() string {
-	user := os.Getenv("USER")
+	user := cmp.Or(os.Getenv("USER"), os.Getenv("USERNAME"))
 	dir, err := os.Getwd()
 	if err != nil {
 		return user

@@ -5,6 +5,7 @@
 import http.server
 import json
 import os
+import socket
 import socketserver
 import sys
 import tempfile
@@ -52,16 +53,21 @@ class Fake(http.server.BaseHTTPRequestHandler):
 
 class ClientTest(unittest.TestCase):
     def setUp(self):
-        directory = tempfile.TemporaryDirectory()
-        self.addCleanup(directory.cleanup)
-        path = os.path.join(directory.name, "s.sock")
-        self.server = socketserver.ThreadingUnixStreamServer(path, Fake)
+        if hasattr(socket, "AF_UNIX") and hasattr(socketserver, "ThreadingUnixStreamServer"):
+            # Short, because macOS limits socket paths to 104 bytes.
+            directory = tempfile.TemporaryDirectory(prefix="rl")
+            self.addCleanup(directory.cleanup)
+            path = os.path.join(directory.name, "s.sock")
+            self.server = socketserver.ThreadingUnixStreamServer(path, Fake)
+            self.client = rlease.Client(path)
+        else:  # Windows: the client uses HTTP there
+            self.server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Fake)
+            self.client = rlease.Client(url=f"http://127.0.0.1:{self.server.server_port}")
         self.server.daemon_threads = True
         self.server.requests, self.server.released = [], threading.Event()
         threading.Thread(target=self.server.serve_forever, daemon=True).start()
         self.addCleanup(self.server.server_close)
         self.addCleanup(self.server.shutdown)
-        self.client = rlease.Client(path)
 
     def script(self, status, *lines, hold=False):
         self.server.script = (status, lines, hold)

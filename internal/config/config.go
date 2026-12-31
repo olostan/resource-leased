@@ -31,6 +31,7 @@ import (
 	"strconv"
 	"time"
 
+	"github.com/olostan/resource-leased/internal/platform"
 	"gopkg.in/yaml.v3"
 )
 
@@ -43,9 +44,14 @@ const Default = `# resource-leased configuration
 # Localhost HTTP API. Only 127.0.0.1 is accepted; set to "" to disable.
 http: "127.0.0.1:17420"
 
-# Unix socket. Default: $XDG_RUNTIME_DIR/resource-leased.sock,
-# or /tmp/resource-leased-$UID.sock.
+# Unix socket. Default: per user; see docs/CONFIGURATION.md.
 # socket: ""
+
+# Who may use the socket (ignored on Windows). "0600" is you alone; "0660" with
+# socket_group lets a group share the daemon. Members of it can see and release
+# each other's leases.
+# socket_mode: "0600"
+# socket_group: ""
 
 # How often lease owners are checked for liveness.
 sweep_interval: 2s
@@ -53,19 +59,25 @@ sweep_interval: 2s
 # Advisory TTL used when a caller gives none.
 default_ttl: 30m
 
-# Usage history for "rlease stats". It stays on this machine.
-# Default: $XDG_STATE_HOME/resource-leased/history.jsonl; set to "" to disable.
+# How long an unload command may run.
+# unload_timeout: 1m
+
+# Usage history for "rlease stats". It stays on this machine. It rotates at
+# history_max_mb, keeping one older file. Set history_file to "" to disable.
 # history_file: ""
+# history_max_mb: 10
+
+# Daemon log. Default: stderr, which the service manager collects.
+# log_file: ""
 
 resources:
   gpu0:
-    description: "RTX 3080 Ti"
-    aliases: [3080ti]
+    description: "first GPU"
     env:
       CUDA_VISIBLE_DEVICES: "0"
   gpu1:
-    description: "RTX 3060"
-    aliases: ["3060"]
+    description: "second GPU"
+    # aliases: ["4090"]   # other names it can be leased by
     env:
       CUDA_VISIBLE_DEVICES: "1"
 
@@ -105,7 +117,12 @@ type Resource struct {
 // Config is the parsed configuration.
 type Config struct {
 	Socket        string
-	HTTP          string // empty disables the TCP listener
+	SocketMode    fs.FileMode   // who may connect to the socket
+	SocketGroup   string        // group that owns the socket, "" for the default
+	UnloadTimeout time.Duration // how long an unload command may run
+	HistoryMaxMB  int           // size at which the history file rotates
+	LogFile       string        // "" logs to stderr
+	HTTP          string        // empty disables the TCP listener
 	SweepInterval time.Duration
 	DefaultTTL    time.Duration
 	History       string // usage history file; empty disables
@@ -114,6 +131,11 @@ type Config struct {
 
 type file struct {
 	Socket        string              `yaml:"socket"`
+	SocketMode    string              `yaml:"socket_mode"`
+	SocketGroup   string              `yaml:"socket_group"`
+	UnloadTimeout string              `yaml:"unload_timeout"`
+	HistoryMaxMB  *int                `yaml:"history_max_mb"`
+	LogFile       string              `yaml:"log_file"`
 	HTTP          *string             `yaml:"http"`
 	SweepInterval string              `yaml:"sweep_interval"`
 	DefaultTTL    string              `yaml:"default_ttl"`
@@ -126,33 +148,7 @@ func Path() string {
 	if p := os.Getenv("RLEASE_CONFIG"); p != "" {
 		return p
 	}
-	dir := os.Getenv("XDG_CONFIG_HOME")
-	if dir == "" {
-		home, _ := os.UserHomeDir()
-		dir = filepath.Join(home, ".config")
-	}
-	return filepath.Join(dir, "resource-leased", "config.yaml")
-}
-
-// DefaultSocket returns the default Unix socket path.
-func DefaultSocket() string {
-	if dir := os.Getenv("XDG_RUNTIME_DIR"); dir != "" {
-		return filepath.Join(dir, "resource-leased.sock")
-	}
-	return "/tmp/resource-leased-" + strconv.Itoa(os.Getuid()) + ".sock"
-}
-
-// DefaultHistory returns the default usage history path.
-func DefaultHistory() string {
-	dir := os.Getenv("XDG_STATE_HOME")
-	if dir == "" {
-		home, err := os.UserHomeDir()
-		if err != nil {
-			return ""
-		}
-		dir = filepath.Join(home, ".local", "state")
-	}
-	return filepath.Join(dir, "resource-leased", "history.jsonl")
+	return platform.UserConfig()
 }
 
 // Load reads path. A missing file yields the built-in defaults.
@@ -181,9 +177,24 @@ func Parse(data []byte) (*Config, error) {
 	}
 	c := &Config{Socket: f.Socket, HTTP: DefaultHTTPAddr, Resources: f.Resources}
 	if c.Socket == "" {
-		c.Socket = DefaultSocket()
+		c.Socket = platform.UserSocket()
 	}
-	c.History = DefaultHistory()
+	mode, err := socketMode(f.SocketMode)
+	if err != nil {
+		return nil, err
+	}
+	c.SocketMode, c.SocketGroup = mode, f.SocketGroup
+	c.HistoryMaxMB = 10
+	if f.HistoryMaxMB != nil {
+		c.HistoryMaxMB = *f.HistoryMaxMB
+	}
+	if c.HistoryMaxMB < 1 {
+		return nil, errors.New("history_max_mb must be at least 1")
+	}
+	if c.LogFile = f.LogFile; c.LogFile != "" && !filepath.IsAbs(c.LogFile) {
+		return nil, fmt.Errorf("log_file must be an absolute path, got %q", c.LogFile)
+	}
+	c.History = platform.UserHistory()
 	if f.History != nil {
 		c.History = *f.History
 	}
@@ -199,7 +210,9 @@ func Parse(data []byte) (*Config, error) {
 			return nil, fmt.Errorf("http must be 127.0.0.1:<port> or empty, got %q", c.HTTP)
 		}
 	}
-	var err error
+	if c.UnloadTimeout, err = duration("unload_timeout", f.UnloadTimeout, time.Minute); err != nil {
+		return nil, err
+	}
 	if c.SweepInterval, err = duration("sweep_interval", f.SweepInterval, 2*time.Second); err != nil {
 		return nil, err
 	}
@@ -263,6 +276,19 @@ func Parse(data []byte) (*Config, error) {
 		}
 	}
 	return c, nil
+}
+
+// socketMode parses an octal mode. The owner always needs access, and execute
+// bits mean nothing on a socket.
+func socketMode(s string) (fs.FileMode, error) {
+	if s == "" {
+		return 0o600, nil
+	}
+	m, err := strconv.ParseUint(s, 8, 32)
+	if err != nil || m&0o600 != 0o600 || m&^uint64(0o666) != 0 {
+		return 0, fmt.Errorf(`socket_mode must be "0600", "0660" or similar, got %q`, s)
+	}
+	return fs.FileMode(m), nil
 }
 
 func duration(name, s string, def time.Duration) (time.Duration, error) {

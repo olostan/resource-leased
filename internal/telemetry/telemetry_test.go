@@ -19,6 +19,7 @@ package telemetry
 import (
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -55,7 +56,7 @@ func TestStatsMetricsAndRotation(t *testing.T) {
 		if err != nil || strings.Contains(string(data), "secret-token") {
 			t.Fatalf("%s %q %v", p, data, err)
 		}
-		if fi, _ := os.Stat(p); fi.Mode().Perm() != 0o600 {
+		if fi, _ := os.Stat(p); runtime.GOOS != "windows" && fi.Mode().Perm() != 0o600 {
 			t.Error("history must be private")
 		}
 	}

@@ -18,13 +18,14 @@ import http.client
 import json
 import os
 import socket
+import stat
 import sys
 import threading
 from collections.abc import Callable, Iterator
 from dataclasses import dataclass, field
 from urllib.parse import urlsplit
 
-__version__ = "0.1.0"
+__version__ = "0.2.0"
 __all__ = ["Busy", "Client", "Error", "Lease", "Refused", "Unavailable", "lease", "resources"]
 
 _DEVICE_VARIABLES = (
@@ -69,13 +70,52 @@ class Lease:
         return {k: v for k, v in self.env.items() if k in _DEVICE_VARIABLES}
 
 
+_HTTP = "http://127.0.0.1:17420"
+
+
+def _system_socket() -> str:
+    if sys.platform == "darwin":
+        return "/Library/Application Support/resource-leased/run/rlease.sock"
+    return "/run/resource-leased/rlease.sock"
+
+
 def _default_socket() -> str:
+    """The user's own daemon, else the system-wide one."""
     if path := os.environ.get("RLEASE_SOCKET"):
         return path
     if runtime := os.environ.get("XDG_RUNTIME_DIR"):
-        return os.path.join(runtime, "resource-leased.sock")
-    path = f"/run/user/{os.getuid()}/resource-leased.sock"
-    return path if os.path.exists(path) else f"/tmp/resource-leased-{os.getuid()}.sock"
+        candidates = [os.path.join(runtime, "resource-leased.sock")]
+    else:
+        candidates = [
+            f"/tmp/resource-leased-{os.getuid()}.sock",
+            f"/run/user/{os.getuid()}/resource-leased.sock",
+        ]
+    candidates.append(_system_socket())
+    return _discover(candidates)
+
+
+def _discover(candidates: list[str]) -> str:
+    """Prefer a socket that answers over one left by a daemon that died."""
+    for path in candidates:
+        connection = _UnixConnection(path, 1)
+        try:
+            connection.connect()
+            return path
+        except OSError:
+            pass
+        finally:
+            connection.close()
+    return next((p for p in candidates if os.path.lexists(p)), candidates[0])
+
+
+def _check_socket(path: str) -> None:
+    """Refuse a socket another user could have planted, e.g. in /tmp."""
+    info = os.lstat(path)
+    if info.st_uid in (os.getuid(), 0):
+        return
+    parent = os.stat(os.path.dirname(path) or ".")
+    if parent.st_mode & (stat.S_IWOTH | stat.S_ISVTX):
+        raise PermissionError(f"{path} is owned by another user")
 
 
 class _UnixConnection(http.client.HTTPConnection):
@@ -84,9 +124,9 @@ class _UnixConnection(http.client.HTTPConnection):
         self._path = path
 
     def connect(self) -> None:
-        # Do not talk to another user's socket in the shared /tmp.
-        if os.lstat(self._path).st_uid != os.getuid():
-            raise PermissionError(f"{self._path} is owned by another user")
+        if not hasattr(socket, "AF_UNIX"):
+            raise OSError("this Python has no Unix sockets; use Client(url=...)")
+        _check_socket(self._path)
         self.sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
         self.sock.settimeout(self.timeout)
         self.sock.connect(self._path)
@@ -115,8 +155,10 @@ def _seconds(value: float | str | None) -> float:
 class Client:
     """Connection settings.
 
-    ``socket_path`` defaults to the daemon's. ``url`` (for example
-    ``http://127.0.0.1:17420``) uses HTTP instead. ``enabled=False`` grants
+    ``socket_path`` defaults to ``$RLEASE_SOCKET``, else the user's daemon, else
+    the system-wide one. ``url`` (default ``$RLEASE_URL``, for example
+    ``http://127.0.0.1:17420``) uses HTTP instead, as does Windows, where Python
+    has no Unix sockets. ``enabled=False`` grants
     everything without a daemon, for hosts where nothing is shared; it is never
     chosen automatically.
     """
@@ -125,6 +167,10 @@ class Client:
         self, socket_path: str | None = None, *, url: str | None = None, enabled: bool = True
     ) -> None:
         self._socket_path = socket_path
+        if url is None and socket_path is None:
+            url = os.environ.get("RLEASE_URL")
+            if not url and not hasattr(socket, "AF_UNIX"):
+                url = _HTTP
         self._url = url
         self.enabled = enabled
 

@@ -55,13 +55,15 @@ COMMANDS                 (rlease <command> --help for flags and examples)
   stats                  past usage
   reload                 apply config changes, keeping leases
   version                client and daemon versions
+  config                 the settings in effect, and whether the file is valid
   daemon                 run the server in the foreground
-  install                install the binary, config and systemd --user service
+  install                install the binary, config and background service
   uninstall              remove them (keeps the config)
 
 Exit codes: 0 success, 75 busy or wait timed out, 1 error.
 Durations look like 90s, 5m or 1h30m. Every command accepts --config FILE and
---socket PATH (or $RLEASE_CONFIG, $RLEASE_SOCKET).
+--socket PATH (or $RLEASE_CONFIG, $RLEASE_SOCKET). $RLEASE_URL, such as
+http://127.0.0.1:17420, uses the HTTP API instead of the socket.
 `
 
 var commandHelp = map[string]string{
@@ -156,17 +158,44 @@ file, or removing a resource that is in use, changes nothing.
 
 Show the client's and the running daemon's versions.
 `,
-	"daemon": `usage: resource-leased daemon [--config FILE] [--socket PATH]
+	"config": `usage: rlease config [--config FILE] [--json]
 
-Run the server in the foreground. Normally systemd does this.
-`,
-	"install": `usage: resource-leased install [--config FILE]
+Show the settings in effect for this user: the config file, whether it exists,
+the socket, the HTTP address, timings and resource names. Exits 1 if the file
+is invalid. No daemon is needed.
 
-Install the binary, a default config and a systemd --user service. Safe to
-repeat to upgrade; it does not restart a daemon that holds leases.
+  --json  machine-readable
 `,
-	"uninstall": `usage: resource-leased uninstall
+	"daemon": `usage: resource-leased daemon [flags]
+
+Run the server in the foreground. Normally the service manager does this.
+
+  --config FILE    settings and resources
+  --socket PATH    Unix socket (overrides the config)
+  --http ADDR      localhost HTTP address, "" to disable (overrides the config)
+  --log-file FILE  log here instead of stderr (overrides the config)
+  --detach         keep running in the background and return
+`,
+	"install": `usage: resource-leased install [flags]
+
+Install the binary, a default config and a service that starts the daemon:
+systemd on Linux, launchd on macOS, and on Windows a logon entry or, with
+--system, a Windows service. Safe to repeat to upgrade; it does not restart a
+daemon that holds leases. An existing config is kept.
+
+  --config FILE  config of the service
+  --system       for the whole machine (as root or Administrator)
+  --group NAME   with --system: members of this group may use the daemon
+  --all-users    with --system: every local user may use the daemon
+  --user NAME    with --system, Linux and macOS: account to run it as
+
+One of --group or --all-users is needed with --system on Linux and macOS. On
+Windows every local user may use a system daemon.
+`,
+	"uninstall": `usage: resource-leased uninstall [--system] [--config FILE]
 
 Remove the service and binary. The config is kept.
+
+  --system  remove the system-wide install
 `,
 }
