@@ -15,7 +15,7 @@ stream-bound leases) when its connection closes.
 ## Client libraries
 
 ```python
-import rlease                      # pip install rlease (after the first release)
+import rlease                      # pip install rlease
 
 with rlease.lease("llm", use="qwen4", wait="5m") as held:
     ...                            # call the model
