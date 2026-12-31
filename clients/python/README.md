@@ -5,7 +5,7 @@ Take turns on shared GPUs and model servers. This is the Python client of
 daemon for Linux; install and start that first. No dependencies.
 
 ```sh
-pip install rlease   # after the first release; until then: pip install ./clients/python
+pip install rlease
 ```
 
 ```python
