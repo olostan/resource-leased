@@ -51,8 +51,11 @@ member() { sudo -u "$USER" env -u XDG_RUNTIME_DIR "$@"; }
 wait_for member "$system" version || { sudo journalctl -u resource-leased || true; exit 1; }
 member "$system" resources
 member bash -c "$(declare -f check_lease); check_lease $system"
-if sudo -u nobody "$system" resources; then
+# -H: nobody must not look for a config in this user's home.
+if out=$(sudo -H -u nobody env -u XDG_RUNTIME_DIR -u XDG_CONFIG_HOME "$system" resources 2>&1); then
   echo "a non-member reached the daemon" >&2
   exit 1
 fi
+# It must be the socket that refuses, not some earlier failure.
+grep 'rlease.sock: connect: permission denied' <<<"$out" || { echo "$out" >&2; exit 1; }
 sudo bin/resource-leased uninstall --system
