@@ -51,8 +51,12 @@ member() { sudo -u "$USER" env -u XDG_RUNTIME_DIR "$@"; }
 wait_for member "$system" version || { sudo journalctl -u resource-leased || true; exit 1; }
 member "$system" resources
 member bash -c "$(declare -f check_lease); check_lease $system"
-# -H: nobody must not look for a config in this user's home.
-if out=$(sudo -H -u nobody env -u XDG_RUNTIME_DIR -u XDG_CONFIG_HOME "$system" resources 2>&1); then
+# "daemon" is an account outside the group. ("nobody" runs the daemon on macOS.)
+# HOME=/ keeps it from looking for a config in a directory it cannot read.
+if [ "$os" = Linux ]; then sock=/run/resource-leased/rlease.sock
+else sock="/Library/Application Support/resource-leased/run/rlease.sock"; fi
+ls -l "$sock"
+if out=$(sudo -u daemon env -u XDG_RUNTIME_DIR -u XDG_CONFIG_HOME HOME=/ "$system" resources 2>&1); then
   echo "a non-member reached the daemon" >&2
   exit 1
 fi

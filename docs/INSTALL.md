@@ -147,7 +147,9 @@ sudo bin/resource-leased install --system --group gpu
 | socket | `/Library/Application Support/resource-leased/run/rlease.sock` |
 | history and log | `/Library/Application Support/resource-leased/state/` |
 
-The daemon runs as `nobody` (or `--user NAME`) with the group you gave.
+The daemon runs as `nobody` (or `--user NAME`) with the group you gave. Other
+programs running as `nobody` can therefore use it too and write its history;
+name a dedicated account with `--user` if that matters.
 `--all-users` lets every local user in.
 
 ```sh
