@@ -90,6 +90,13 @@ func New(path string) *Collector {
 		events: map[key]int{}, held: map[string]float64{}, waited: map[string]float64{}}
 }
 
+// SetMaxMB sets the size at which the history file rotates.
+func (c *Collector) SetMaxMB(mb int) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.maxBytes = int64(mb) << 20
+}
+
 // SetPath changes where history is written.
 func (c *Collector) SetPath(path string) {
 	c.mu.Lock()

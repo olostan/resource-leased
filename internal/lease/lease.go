@@ -45,8 +45,6 @@ var (
 	ErrUnload          = errors.New("unload command failed")
 )
 
-const unloadTimeout = 60 * time.Second
-
 var validUse = regexp.MustCompile(`^[A-Za-z0-9._:/+-]{0,128}$`)
 
 // Priority orders the queue. It never takes a lease away from its holder.
@@ -212,16 +210,17 @@ type Manager struct {
 	// so it must be quick and must not call back. Set before use.
 	Observe func(Event)
 
-	mu         sync.Mutex
-	resources  map[string]*resource // by canonical name
-	aliases    map[string]string
-	held       []*held   // oldest first
-	queue      []*waiter // one FIFO for all resources
-	defaultTTL time.Duration
-	interval   time.Duration // between sweeps
-	prober     Prober
-	now        func() time.Time
-	subs       map[chan Event]struct{}
+	mu            sync.Mutex
+	resources     map[string]*resource // by canonical name
+	aliases       map[string]string
+	held          []*held   // oldest first
+	queue         []*waiter // one FIFO for all resources
+	defaultTTL    time.Duration
+	interval      time.Duration // between sweeps
+	unloadTimeout time.Duration
+	prober        Prober
+	now           func() time.Time
+	subs          map[chan Event]struct{}
 }
 
 // NewManager builds a Manager for the configured resources.
@@ -239,6 +238,7 @@ func NewManager(c *config.Config, p Prober) *Manager {
 // apply installs a configuration. Callers other than NewManager hold m.mu.
 func (m *Manager) apply(c *config.Config) {
 	m.defaultTTL, m.interval = c.DefaultTTL, c.SweepInterval
+	m.unloadTimeout = c.UnloadTimeout
 	m.resources, m.aliases = map[string]*resource{}, map[string]string{}
 	for name, rc := range c.Resources {
 		m.resources[name] = &resource{name: name, cfg: rc, members: membersOf(name, rc)}
@@ -358,6 +358,7 @@ func (m *Manager) unload(ctx context.Context, name string) error {
 	}
 	var jobs []job
 	m.mu.Lock()
+	timeout := m.unloadTimeout
 	var taken []string
 	if r, ok := m.resources[name]; ok {
 		taken = r.members
@@ -370,7 +371,7 @@ func (m *Manager) unload(ctx context.Context, name string) error {
 	m.mu.Unlock()
 	sort.Slice(jobs, func(i, j int) bool { return jobs[i].composite < jobs[j].composite })
 	for _, j := range jobs {
-		c, cancel := context.WithTimeout(ctx, unloadTimeout)
+		c, cancel := context.WithTimeout(ctx, timeout)
 		err := m.RunUnload(c, j.argv, []string{"RLEASE_RESOURCE=" + name, "RLEASE_COMPOSITE=" + j.composite})
 		cancel()
 		if err != nil {

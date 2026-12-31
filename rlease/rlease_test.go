@@ -21,6 +21,7 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"path/filepath"
 	"testing"
 	"time"
@@ -46,7 +47,12 @@ func daemon(t *testing.T) (*lease.Manager, *http.Server, *rlease.Client) {
 		t.Fatal(err)
 	}
 	m := lease.NewManager(c, alive{})
-	path := filepath.Join(t.TempDir(), "s.sock")
+	dir, err := os.MkdirTemp("", "rl") // short, for macOS socket paths
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { os.RemoveAll(dir) })
+	path := filepath.Join(dir, "s.sock")
 	l, unlock, err := server.ListenUnix(path)
 	if err != nil {
 		t.Fatal(err)

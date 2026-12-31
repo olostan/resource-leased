@@ -21,6 +21,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestDefaultsAndExample(t *testing.T) {
@@ -70,5 +71,22 @@ func TestCompositeExample(t *testing.T) {
 	c, err := Parse([]byte(Default + "  llm:\n" + strings.ReplaceAll(block, "  #   ", "    ")))
 	if err != nil || len(c.Resources["llm"].Requires) != 2 || len(c.Resources["llm"].Unload) != 4 {
 		t.Fatalf("%+v %v", c, err)
+	}
+}
+
+func TestServerSettings(t *testing.T) {
+	c, err := Parse([]byte(`resources: {gpu0: {}}`))
+	if err != nil || c.SocketMode != 0o600 || c.UnloadTimeout != time.Minute || c.HistoryMaxMB != 10 || c.LogFile != "" {
+		t.Fatalf("%+v, %v", c, err)
+	}
+	logFile := filepath.Join(t.TempDir(), "d.log")
+	c, err = Parse([]byte("resources: {gpu0: {}}\nsocket_mode: \"0660\"\nsocket_group: gpu\nunload_timeout: 5s\nhistory_max_mb: 1\nlog_file: '" + logFile + "'"))
+	if err != nil || c.SocketMode != 0o660 || c.SocketGroup != "gpu" || c.UnloadTimeout != 5*time.Second || c.LogFile != logFile {
+		t.Fatalf("%+v, %v", c, err)
+	}
+	for _, bad := range []string{`socket_mode: "0400"`, `socket_mode: "0700"`, `socket_mode: rw`, "history_max_mb: 0", "log_file: relative", "unload_timeout: -1s"} {
+		if _, err := Parse([]byte("resources: {gpu0: {}}\n" + bad)); err == nil {
+			t.Errorf("%q accepted", bad)
+		}
 	}
 }

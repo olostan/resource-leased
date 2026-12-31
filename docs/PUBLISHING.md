@@ -29,7 +29,7 @@ Each release:
 
    ```sh
    git switch main && git pull
-   git tag python-v0.1.0 && git push origin python-v0.1.0
+   git tag python-v0.2.0 && git push origin python-v0.2.0
    ```
 
 3. Approve the run if you added a reviewer, then check
@@ -42,11 +42,11 @@ daemon and the Go client together.
 
 ```sh
 git switch main && git pull
-git tag v0.1.0 && git push origin v0.1.0
-gh release create v0.1.0 --generate-notes
-GOPROXY=https://proxy.golang.org go list -m github.com/olostan/resource-leased@v0.1.0
+git tag v0.2.0 && git push origin v0.2.0
+GOPROXY=https://proxy.golang.org go list -m github.com/olostan/resource-leased@v0.2.0
 ```
 
-The last command makes the module proxy fetch it, after which
+Pushing the tag runs `release.yml`, which creates the GitHub release and attaches
+binaries for Linux, macOS and Windows with their checksums. The last command makes the module proxy fetch it, after which
 <https://pkg.go.dev/github.com/olostan/resource-leased/rlease> shows the docs.
 Before `v1.0.0` the API may change between minor versions.

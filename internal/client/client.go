@@ -27,10 +27,9 @@ import (
 	"io"
 	"net"
 	"net/http"
-	"os"
 	"strings"
-	"syscall"
 
+	"github.com/olostan/resource-leased/internal/platform"
 	"github.com/olostan/resource-leased/internal/server"
 )
 
@@ -40,21 +39,18 @@ type Client struct {
 	Base string
 }
 
-// New returns a client for the socket at path. It refuses a socket owned by
-// another user, which matters for the world-writable /tmp fallback.
+// New returns a client for the socket at path. It refuses a socket that
+// another user could have planted.
 func New(path string) *Client {
 	dial := func(ctx context.Context, _, _ string) (net.Conn, error) {
-		fi, err := os.Lstat(path)
-		if err != nil {
-			return nil, err
-		}
-		if st, ok := fi.Sys().(*syscall.Stat_t); ok && int(st.Uid) != os.Getuid() {
-			return nil, fmt.Errorf("%s is owned by uid %d, not by you", path, st.Uid)
-		}
-		var d net.Dialer
-		return d.DialContext(ctx, "unix", path)
+		return platform.Dial(ctx, path)
 	}
 	return &Client{HTTP: &http.Client{Transport: &http.Transport{DialContext: dial}}, Base: "http://localhost"}
+}
+
+// NewHTTP returns a client for the localhost HTTP API at url.
+func NewHTTP(url string) *Client {
+	return &Client{HTTP: &http.Client{}, Base: strings.TrimRight(url, "/")}
 }
 
 // Status fetches the state of all resources.

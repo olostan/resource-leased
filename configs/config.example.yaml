@@ -3,9 +3,14 @@
 # Localhost HTTP API. Only 127.0.0.1 is accepted; set to "" to disable.
 http: "127.0.0.1:17420"
 
-# Unix socket. Default: $XDG_RUNTIME_DIR/resource-leased.sock,
-# or /tmp/resource-leased-$UID.sock.
+# Unix socket. Default: per user; see docs/CONFIGURATION.md.
 # socket: ""
+
+# Who may use the socket (ignored on Windows). "0600" is you alone; "0660" with
+# socket_group lets a group share the daemon. Members of it can see and release
+# each other's leases.
+# socket_mode: "0600"
+# socket_group: ""
 
 # How often lease owners are checked for liveness.
 sweep_interval: 2s
@@ -13,19 +18,25 @@ sweep_interval: 2s
 # Advisory TTL used when a caller gives none.
 default_ttl: 30m
 
-# Usage history for "rlease stats". It stays on this machine.
-# Default: $XDG_STATE_HOME/resource-leased/history.jsonl; set to "" to disable.
+# How long an unload command may run.
+# unload_timeout: 1m
+
+# Usage history for "rlease stats". It stays on this machine. It rotates at
+# history_max_mb, keeping one older file. Set history_file to "" to disable.
 # history_file: ""
+# history_max_mb: 10
+
+# Daemon log. Default: stderr, which the service manager collects.
+# log_file: ""
 
 resources:
   gpu0:
-    description: "RTX 3080 Ti"
-    aliases: [3080ti]
+    description: "first GPU"
     env:
       CUDA_VISIBLE_DEVICES: "0"
   gpu1:
-    description: "RTX 3060"
-    aliases: ["3060"]
+    description: "second GPU"
+    # aliases: ["4090"]   # other names it can be leased by
     env:
       CUDA_VISIBLE_DEVICES: "1"
 
